@@ -156,14 +156,6 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ---
 
-## 已知限制
-
-- **视频不转码**：`moov` 在文件尾的 MP4 要整段下载才能播（可用 `ffmpeg -movflags +faststart` 重排）；HEVC 等格式依赖设备解码能力。
-- **PWA 无离线缓存**：Service Worker 需要 HTTPS，默认内网 HTTP 部署下不启用；挂上证书后可再加。
-- **忘记密码有两个前提**：账号绑了邮箱 + 家庭配了 SMTP，缺一不可。
-
----
-
 ## 版本与许可
 
 当前版本 **5.0.7**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。
