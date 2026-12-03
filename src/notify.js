@@ -65,7 +65,10 @@ let dedupedCount = 0;
 /** 去重键：拿不到稳定 id 时返回空串（= 这次不做去重，按原行为发送） */
 function dedupeKey(ev) {
   if (ev.id == null || ev.id === '') return '';
-  return `${ev.actor.id}|${ev.kind}|${ev.id}`;
+  /* v5.0.8：完成事件单独占一个去重键。否则「刚编辑完就勾完成」会被 3 分钟窗口吞掉，
+     参与人永远收不到「已由谁完成」—— 这两件事的语义完全不同，不能互相去重。 */
+  const tail = ev.action === 'complete' ? '|done' : '';
+  return `${ev.actor.id}|${ev.kind}|${ev.id}${tail}`;
 }
 
 /** 清空去重窗口（测试与「立即重新扫描」共用：窗口卡死后要给一个恢复手段） */
@@ -159,6 +162,9 @@ function nounOf(kind) {
 
 function verbOf(action, kind) {
   if (kind === 'comment') return '评论了';
+  /* v5.0.8：完成是独立动作 —— 它既不是「新增」也不是「更新」，
+     文案必须让人一眼看出「这件事已经由某个人做完了」。 */
+  if (action === 'complete') return '完成了';
   return action === 'update' ? '更新了' : '新增了';
 }
 
@@ -421,6 +427,12 @@ function changed(ev) {
     /* 私密内容只发给名单里的人。★ 放在 notifyTargets 之后：个人偏好（不想收 / 分项关闭）
        依然优先，名单只能进一步收窄，不能反过来把「关掉了通知」的人拉回来。 */
     if (visPrivate) targets = targets.filter((t) => allowed.includes(Number(t.id)));
+    /* v5.0.8：完成通知的收件人由业务层指定（参与人名单）——
+       这里只做「进一步收窄」，不会把被个人偏好关掉的人重新拉回来。 */
+    if (Array.isArray(ev.recipientIds)) {
+      const only = new Set(ev.recipientIds.map((x) => Number(x)).filter(Boolean));
+      targets = targets.filter((t) => only.has(Number(t.id)));
+    }
     if (!targets.length) return false;
 
     const nowMs = Date.now();

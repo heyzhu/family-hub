@@ -647,6 +647,142 @@ function parseAttachmentList(raw) {
     .filter((a) => a && a.path && /^\/api\/(file|media)\//.test(a.path));
 }
 
+/**
+ * v5.0.8：待办编辑推送与完成通知共用的文案助手。
+ * 这里只做「把库里的原值翻译成人话」，不参与任何入库判断 ——
+ * 入库口径仍在 update / completeOccurrence 里，避免两处各算一套。
+ */
+const REPEAT_TEXT = {
+  '': '不重复',
+  daily: '每天',
+  weekly: '每周',
+  monthly_solar: '每月（公历）',
+  monthly_lunar: '每月（农历）',
+  yearly_solar: '每年（公历）',
+  yearly_lunar: '每年（农历）',
+  solar_daily: '每天',
+  solar_weekly: '每周',
+  solar_monthly: '每月',
+  solar_yearly: '每年',
+  lunar_monthly: '每月（农历）',
+  lunar_yearly: '每年（农历）',
+};
+
+function todoNames(raw) {
+  try {
+    const arr = JSON.parse(String(raw == null ? '[]' : raw));
+    return Array.isArray(arr) ? arr.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  } catch { return []; }
+}
+
+function repeatTextOf(row) {
+  const rule = String((row && (row.repeat_rule || row.repeat)) || '');
+  return REPEAT_TEXT[rule] || rule || '不重复';
+}
+
+function advanceTextOf(row) {
+  const v = Number(row && row.remind_advance_value);
+  const unit = String((row && row.remind_advance_unit) || 'day');
+  if (Number.isFinite(v) && v >= 0) {
+    if (v === 0) return '准时';
+    const u = unit === 'minute' ? '分钟' : unit === 'hour' ? '小时' : '天';
+    return `${v} ${u}`;
+  }
+  const legacy = Number(row && row.remind_advance_days);
+  if (Number.isFinite(legacy) && legacy >= 0) return legacy ? `${legacy} 天` : '准时';
+  return '跟随家庭设置';
+}
+
+function visibilityTextOf(row) {
+  if (String((row && row.visibility) || 'family') === 'family') return '全家可见';
+  const ids = String((row && row.visible_to) || '').split(',').map((x) => Number(x)).filter(Boolean);
+  return ids.length ? `指定成员可见（${ids.length} 人）` : '仅自己可见';
+}
+
+/**
+ * 编辑前后的差异摘要。只列「人真正会在意的字段」，
+ * 备注不输出全文（可能很长且涉及隐私），只说已更新 / 已清空。
+ * @returns {string} 形如「日期：2026-12-01 → 2026-12-02；参与人：妈妈 → 妈妈、爸爸」
+ */
+function todoChangeLines(before, after) {
+  const out = [];
+  const add = (label, a, b) => {
+    const x = String(a == null ? '' : a).trim();
+    const y = String(b == null ? '' : b).trim();
+    if (x !== y) out.push(`${label}：${x || '（空）'} → ${y || '（空）'}`);
+  };
+  add('标题', before.title, after.title);
+  if (String(before.note || '') !== String(after.note || '')) {
+    out.push(`备注：${String(after.note || '').trim() ? '已更新' : '已清空'}`);
+  }
+  add('日期', before.todo_date, after.todo_date);
+  add('结束日期', before.end_date, after.end_date);
+  add('开始时间', before.start_time, after.start_time);
+  add('结束时间', before.end_time, after.end_time);
+  add('地点', before.location, after.location);
+  const pa = todoNames(before.participants);
+  const pb = todoNames(after.participants);
+  if (pa.join('|') !== pb.join('|')) {
+    out.push(`参与人：${pa.length ? pa.join('、') : '（无）'} → ${pb.length ? pb.join('、') : '（无）'}`);
+  }
+  add('重复', repeatTextOf(before), repeatTextOf(after));
+  add('可见范围', visibilityTextOf(before), visibilityTextOf(after));
+  const ra = before.remind ? '开启' : '关闭';
+  const rb = after.remind ? '开启' : '关闭';
+  if (ra !== rb) out.push(`提醒：${ra} → ${rb}`);
+  add('提前提醒', advanceTextOf(before), advanceTextOf(after));
+  const ua = Number(before.urge_minutes) || 0;
+  const ub = Number(after.urge_minutes) || 0;
+  if (ua !== ub) out.push(`催促：${ua ? `每 ${ua} 分钟` : '关闭'} → ${ub ? `每 ${ub} 分钟` : '关闭'}`);
+  // 详情行整体会被 notify.clip 截到 400 字；这里先限 8 项，保证最关键的改动不被截掉
+  return out.slice(0, 8).join('；');
+}
+
+/** 参与人名字 → 家庭账号 id（只认启用中的账号；名字与用户名都算匹配） */
+function todoParticipantIds(row) {
+  const names = todoNames(row && row.participants);
+  if (!names.length) return [];
+  const rows = db.all('SELECT id, username, display_name FROM users WHERE deleted = 0');
+  const ids = [];
+  for (const n of names) {
+    const hit = rows.find((u) => String(u.display_name || '') === n || String(u.username || '') === n);
+    if (hit && !ids.includes(Number(hit.id))) ids.push(Number(hit.id));
+  }
+  return ids;
+}
+
+/**
+ * 完成通知：只发给「参与人里除完成者以外的人」。
+ * 没有参与人、或参与人都没绑定账号时不发 —— 需求口径是「其他参与人」，不是全家广播。
+ */
+function notifyTodoDone(me, row, opts) {
+  try {
+    const o = opts || {};
+    const ids = todoParticipantIds(row).filter((id) => id !== Number(me.id));
+    if (!ids.length) return false;
+    const rs = reminders.loadRemindSettings();
+    const now = o.now instanceof Date ? o.now : new Date();
+    const day = o.occDate || reminders.wallDateKey(now, rs.tzOffsetMinutes);
+    const clock = clockOfMoment(now, rs.tzOffsetMinutes);
+    const plan = [day, row.start_time].filter(Boolean).join(' ');
+    const via = o.via === 'wecom' ? '企业微信回复' : '网页端';
+    return notify.changed({
+      actor: me,
+      kind: 'todo',
+      action: 'complete',
+      id: Number(row.id),
+      title: row.title,
+      visibility: row.visibility,
+      visibleTo: row.visible_to,
+      recipientIds: ids,
+      detail: `完成于 ${day} ${clock}（${via}）${plan ? ` · 原定：${plan}` : ''}`,
+    });
+  } catch {
+    /* 通知是尽力而为，绝不能把「标记完成」本身弄失败 */
+    return false;
+  }
+}
+
 /* ── 待办事项 ───────────────────────────────────────────── */
 
 /** 组装 shapeTodo 需要的提醒上下文（全局默认时间 / 提前天数 / 时区 / 今天） */
@@ -900,12 +1036,18 @@ const todos = {
       else throw fail('这一天不是这条重复事项的日期');
     }
     const done = (b || {}).done == null ? true : !!(b || {}).done;
+    /* v5.0.8：只有「从没勾过 → 勾上」才推送完成消息。
+       重复勾同一天（例如两只手机同时点）不应该给对方发第二遍。 */
+    const alreadyDone = !!db.get(
+      'SELECT 1 AS x FROM todo_done_marks WHERE todo_id = ? AND occ_date = ?', [id, day],
+    );
     if (done) {
       db.run(
         'INSERT INTO todo_done_marks (todo_id, occ_date, user_id, done_at) VALUES (?,?,?,?)'
         + ' ON CONFLICT(todo_id, occ_date) DO UPDATE SET user_id = excluded.user_id, done_at = excluded.done_at',
         [id, day, me.id, nowIso()],
       );
+      if (!alreadyDone) notifyTodoDone(me, row, { occDate: day });
     } else {
       db.run('DELETE FROM todo_done_marks WHERE todo_id = ? AND occ_date = ?', [id, day]);
     }
@@ -1077,6 +1219,8 @@ const todos = {
       ? String(row.repeat_ended_at || '') : '';
     // 年度重复事项不参与完成状态，始终保持未完成
     const done = repeat ? 0 : (b.done == null ? row.done : (b.done ? 1 : 0));
+    /* v5.0.8：完成通知只认「未完成 → 完成」这一次跃迁；重复事项走 completeOccurrence。 */
+    const becameDone = done === 1 && !row.done && !repeat;
     // 提醒时点被改到将来的话，允许重新提醒一次（remind_key 也要一起清掉，
     // 否则重复事项会因为「该落点已经提醒过」而永远不再发）
     // ★ 必须带上「提前天数」：管理员设了提前 3 天提醒时，判定「是否还来得及再发一次」
@@ -1170,14 +1314,23 @@ const todos = {
     if (done === 1 && !row.done && !repeat) {
       urge.stopUrgeManual(id);
     }
-    const todo = shapeTodo(db.get('SELECT * FROM todos WHERE id = ?', [id]), me, ctx);
+    const fresh = db.get('SELECT * FROM todos WHERE id = ?', [id]);
+    const todo = shapeTodo(fresh, me, ctx);
+    /* v5.0.8：完成 → 给其他参与人发一条「已由谁完成」。
+       与内容变更通知分开：完成通知的收件人只有参与人，不按「全家可见」广播。 */
+    if (becameDone) notifyTodoDone(me, fresh, {});
     // 只勾选/取消完成不算「更新了内容」，不打扰家人
     const CONTENT_FIELDS = ['title', 'note', 'date', 'endDate', 'startTime', 'endTime', 'location',
       'participants', 'repeat', 'visibility', 'visibleTo'];
     if (CONTENT_FIELDS.some((k) => b[k] != null)) {
+      /* v5.0.8：推送正文列出「哪几个字段从什么改成了什么」。
+         旧版只写日期 + 时间，收到的人看不出这次编辑动了什么。
+         没有实质差异时退回原来的日期摘要，避免发一条空变更。 */
+      const diff = todoChangeLines(row, fresh);
       notify.changed({
         actor: me, kind: 'todo', action: 'update', visibility, visibleTo, id: todo.id,
-        title: todo.title, detail: [todo.date || '未安排日期', todo.startTime].filter(Boolean).join(' '),
+        title: todo.title,
+        detail: diff || [todo.date || '未安排日期', todo.startTime].filter(Boolean).join(' '),
       });
     }
     return todo;
@@ -2774,9 +2927,12 @@ function wecomCompleteTodo(me) {
   const hit = urge.pickToComplete(me.username);
   if (!hit) return '没有找到未完成的待办（今天没有到点的事项，重复事项也只认今天这一落点）。';
   urge.markDone(hit.id, { via: 'wecom' });
+  /* v5.0.8：企业微信回复「已完成」也算一次完成动作，同样要告诉其他参与人。
+     重复事项只完成今天这一落点，occDate 必须传今天的墙上日期。 */
+  const isRepeat = !!String(hit.repeat_rule || hit.repeat || '');
+  notifyTodoDone(me, hit, { via: 'wecom', occDate: isRepeat ? bills.todayKey() : '' });
   /* v4.28.6：重复事项回「已完成」= 勾掉今天这一落点，整条规则明天照常 —— 文案必须说清，
      否则用户会以为「每天的事被我永久关掉了」。 */
-  const isRepeat = !!String(hit.repeat_rule || hit.repeat || '');
   return isRepeat
     ? `✅ 已把今天的「${hit.title}」标记为完成，明天到点会照常提醒。`
     : `✅ 已把「${hit.title}」标记为完成，催促到此为止。`;
@@ -4279,4 +4435,7 @@ module.exports = {
   wecomJobIdle, wecomSendTo,
   // v4.8.0：序号选择的解析与入账、今日待办文案（都是可直接单测的纯函数）
   wecomParseOcrPick, wecomCommitOcr, wecomTodayTodos, WECOM_TODO_QUERY_RE,
+  /* v5.0.8：编辑推送的「改了什么」是纯字符串计算，单测直接喂两行假数据比
+     起服务 + 配 SMTP 再读邮件正文精确得多（同 wecomParseTodo 的理由）。 */
+  todoChangeLines,
 };

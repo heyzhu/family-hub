@@ -133,7 +133,17 @@ a:hover { color: var(--primary-dark); }
      · 页签切换只换显隐（.hidden），动画只做透明度，不做位移（避免闪烁）
    ═══════════════════════════════════════════════════════════════════════ */
 
-.app { min-height: 100dvh; display: flex; flex-direction: column; }
+.app {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  /* v5.0.8：三套浅色主题改成「整页有色」而不只是按钮有色 ——
+     顶部一层很淡的主色光晕，配合各主题更明显的 --paper / --surface，
+     换主题时第一屏就能看出来，不用去找按钮。 */
+  background:
+    radial-gradient(120% 52% at 50% -8%, var(--glow-1) 0%, transparent 62%),
+    var(--paper);
+}
 
 /* ── 顶栏 ───────────────────────────────────────────────────────────
    半透明 + 毛玻璃：滚动时内容从下面穿过，视线不被一条实线切断。
@@ -151,7 +161,8 @@ a:hover { color: var(--primary-dark); }
   background: var(--bar-bg);
   backdrop-filter: saturate(180%) blur(14px);
   -webkit-backdrop-filter: saturate(180%) blur(14px);
-  border-bottom: 1px solid var(--line-soft);
+  /* v5.0.8：顶栏下沿改用主色描边，三套主题各有自己的边线颜色 */
+  border-bottom: 1px solid var(--primary-line);
 }
 .topbar-left { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 /* v4.28.12：顶栏品牌图换成图标文件（与 PWA / 登录页同源）——
@@ -174,6 +185,8 @@ a:hover { color: var(--primary-dark); }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* v5.0.8：站点名用主题主色，换主题时最显眼的一处跟着变 */
+  color: var(--primary-ink);
 }
 .topbar-right { display: flex; align-items: center; gap: var(--sp-1); }
 
@@ -206,6 +219,18 @@ a:hover { color: var(--primary-dark); }
   width: 100%;
 }
 .view { display: flex; flex-direction: column; gap: var(--sp-4); }
+/* v5.0.8：左右滑动切换页签 / 子视图的入场动画。
+   只动 16px + 透明度，不整屏横移 —— 手机上整屏滑动的掉帧比「没有动画」更难受。 */
+.view.swipe-left { animation: viewSlideLeft .22s var(--ease); }
+.view.swipe-right { animation: viewSlideRight .22s var(--ease); }
+@keyframes viewSlideLeft {
+  from { opacity: .55; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes viewSlideRight {
+  from { opacity: .55; transform: translateX(-16px); }
+  to { opacity: 1; transform: none; }
+}
 #view-moments { gap: 8px; }
 #view-records { gap: 7px; }
 
@@ -222,7 +247,8 @@ a:hover { color: var(--primary-dark); }
   background: var(--bar-bg);
   backdrop-filter: saturate(180%) blur(16px);
   -webkit-backdrop-filter: saturate(180%) blur(16px);
-  border-top: 1px solid var(--line);
+  /* v5.0.8：底栏上沿同样跟主色走，与顶栏形成一套完整的主题边框 */
+  border-top: 1px solid var(--primary-line);
 }
 .tabbar button {
   flex: 1;
@@ -885,7 +911,8 @@ select.inp-compact { padding-right: 26px; }
   align-items: center;
   font-size: var(--fs-s);
   font-weight: 700;
-  color: var(--text-2);
+  /* v5.0.8：分区标题跟主题主色走，卡片内部也能看出这套主题的色相 */
+  color: var(--primary-ink);
   letter-spacing: .02em;
 }
 .count-pill {

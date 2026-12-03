@@ -98,164 +98,162 @@
   --glass-ink: #3b332b;
 }
 
-/* ── 0.2 主题一：青野（绿）────────────────────────────────────────────
-   取 Tailwind green / emerald 家族的中段作为品牌色（#0B7A57 ≈ 介于
-   emerald-700 #047857 与 green-700 #15803D 之间，往暖侧偏了一点，
-   在暖白底上不刺眼）；底子用带绿调的冷白，避免和米白主题撞脸。
-   辅色是陶土橘 #C97B4A —— 绿配陶土是家居配色里最稳的一组，
-   只用于「未读 / 强调标签」这类小面积。 */
+/* ── 0.2 主题一：青野（松林绿）────────────────────────────────────────
+   v5.0.8：三套浅色主题重设主色。旧版三套的底色都接近白，差别只落在按钮上，
+   用户反馈「换了主题像没换」。这一版把底色、卡片、描边整体压向各自的色相，
+   主色也加深到能承载白字的程度（primary 对白字 6.49:1，WCAG AA 之上）。
+   ★ 色相身份不变：青野仍是绿，米白仍是暖棕，澄蓝仍是蓝 —— 换的是浓度，不是性格。 */
 :root[data-theme="forest"] {
-  --paper: #f4f8f5;
-  --paper-2: #eaf2ed;
-  --paper-3: #e1ebe5;
+  --paper: #e9f2ec;
+  --paper-2: #dcebe2;
+  --paper-3: #cfe2d7;
 
-  --surface: #ffffff;
-  --surface-2: #f8fbf9;
-  --surface-3: #eef4f0;
+  --surface: #fbfdfb;
+  --surface-2: #f3faf6;
+  --surface-3: #e3f0e9;
 
-  --line: #dde8e2;
-  --line-strong: #c6d6cd;
-  --line-soft: #e9f1ec;
+  --line: #c9ded3;
+  --line-strong: #aecbbe;
+  --line-soft: #dbeae2;
 
-  --ink: #1e2a24;
+  --ink: #14231c;
   --ink-inverse: #ffffff;
-  --text: #1e2a24;
-  --text-2: #4f5f56;
-  --muted: #7f9187;
+  --text: #1c2b23;
+  --text-2: #465a4f;
+  --muted: #587063;
 
-  --primary: #0b7a57;
-  --primary-dark: #086848;
-  --primary-soft: #e3f3ec;
-  --primary-line: #b9decd;
-  --primary-ink: #075640;
+  --primary: #0e6b4f;
+  --primary-dark: #0a533d;
+  --primary-soft: #d3ebe0;
+  --primary-line: #a6d0bd;
+  --primary-ink: #06402f;
 
-  --accent: #c97b4a;
-  --accent-dark: #a9602f;
-  --accent-soft: #fbede2;
-  --accent-line: #f0d5bf;
+  --accent: #b85f31;
+  --accent-dark: #8f4420;
+  --accent-soft: #f8e3d5;
+  --accent-line: #ecc8b0;
 
-  --warn: #b0761f;
-  --warn-soft: #fbf1de;
-  --warn-line: #eedcb6;
-  --warn-ink: #7a5213;
+  --warn: #99681a;
+  --warn-soft: #f7ecd6;
+  --warn-line: #e6d3ac;
+  --warn-ink: #6d490d;
 
-  --danger: #c0503d;
-  --danger-soft: #fbeae6;
-  --danger-line: #f0cec5;
-  --danger-ink: #98392a;
+  --danger: #b0442e;
+  --danger-soft: #fae5df;
+  --danger-line: #edc6bb;
+  --danger-ink: #8b3120;
 
-  --dot: #e2593f;
-  --glow-1: rgba(11, 122, 87, .12);
-  --glow-2: rgba(201, 123, 74, .12);
-  --bar-bg: rgba(244, 248, 245, .88);
-  --scrim: rgba(22, 34, 27, .40);
-  --media: #101a15;
+  --dot: #d95236;
+  --glow-1: rgba(14, 107, 79, .16);
+  --glow-2: rgba(184, 95, 49, .14);
+  --bar-bg: rgba(233, 242, 236, .90);
+  --scrim: rgba(16, 32, 24, .44);
+  --media: #0c1712;
 }
 
-/* ── 0.3 主题二：米白（奶油）──────────────────────────────────────────
-   参考中文设计圈「奶油风」的明度阶梯：基底 #FAF7F2 → 辅助 #EDE4D8
-   → 主体 #D9C7B0 → 强调 #C9B49A → 文字 #6B5644。
-   但按钮要能承载白字，所以把「可点击的主色」压深到奶咖 #8F6539
-   （#D9C7B0 那类浅驼只做分区底色，不做主色）。 */
+/* ── 0.3 主题二：米白（琥珀奶油）──────────────────────────────────────
+   v5.0.8：底色从「近白奶油」压到真正的暖沙色（#F6EBD9），
+   主色从奶咖加深为焦糖棕（#8A4B1E，对白字 6.76:1），辅色改用墨绿。
+   目标不是「更黄」，而是让整页在自然光下就能看出这是一套暖色主题。 */
 :root,
 :root[data-theme="paper"] {
-  --paper: #faf7f2;
-  --paper-2: #f3ece1;
-  --paper-3: #ebe2d4;
+  --paper: #f6ebd9;
+  --paper-2: #efdfc7;
+  --paper-3: #e6d2b4;
 
-  --surface: #ffffff;
-  --surface-2: #fdfaf5;
-  --surface-3: #f5efe6;
+  --surface: #fffbf3;
+  --surface-2: #fbf3e4;
+  --surface-3: #f2e4cf;
 
-  --line: #ebe2d5;
-  --line-strong: #d9cbb8;
-  --line-soft: #f2eadf;
+  --line: #e0cdb0;
+  --line-strong: #c9b08b;
+  --line-soft: #eddec8;
 
-  --ink: #3b332b;
-  --ink-inverse: #fffdfa;
-  --text: #3b332b;
-  --text-2: #6b5f52;
-  --muted: #9b8e7e;
+  --ink: #33271b;
+  --ink-inverse: #fffdf8;
+  --text: #3b2e20;
+  --text-2: #6a563f;
+  --muted: #7d6748;
 
-  --primary: #8f6539;
-  --primary-dark: #744e28;
-  --primary-soft: #f7efe4;
-  --primary-line: #e8d8c2;
-  --primary-ink: #553a1c;
+  --primary: #8a4b1e;
+  --primary-dark: #6d3813;
+  --primary-soft: #f4dfca;
+  --primary-line: #e3c19f;
+  --primary-ink: #4c280c;
 
-  --accent: #7c9082;
-  --accent-dark: #5f7568;
-  --accent-soft: #edf2ee;
-  --accent-line: #d3e0d7;
+  --accent: #4f6b57;
+  --accent-dark: #3a523f;
+  --accent-soft: #e4eee7;
+  --accent-line: #c6d9cb;
 
-  --warn: #b0742f;
-  --warn-soft: #fbf2e2;
-  --warn-line: #eeddbc;
-  --warn-ink: #7c5115;
+  --warn: #9c621a;
+  --warn-soft: #f9ecd4;
+  --warn-line: #e9d2a9;
+  --warn-ink: #6f430c;
 
-  --danger: #b34a38;
-  --danger-soft: #fbeae5;
-  --danger-line: #f0cec4;
-  --danger-ink: #8f3626;
+  --danger: #a8422f;
+  --danger-soft: #f9e4de;
+  --danger-line: #eac5b8;
+  --danger-ink: #832f1f;
 
-  --dot: #d9553c;
-  --glow-1: rgba(143, 101, 57, .12);
-  --glow-2: rgba(124, 144, 130, .12);
-  --bar-bg: rgba(250, 247, 242, .9);
-  --scrim: rgba(48, 38, 28, .42);
-  --media: #17120e;
+  --dot: #cf4b32;
+  --glow-1: rgba(138, 75, 30, .16);
+  --glow-2: rgba(79, 107, 87, .14);
+  --bar-bg: rgba(246, 235, 217, .92);
+  --scrim: rgba(44, 32, 20, .46);
+  --media: #171008;
 }
 
-/* ── 0.4 主题三：澄蓝 ──────────────────────────────────────────────────
-   蓝的冷感容易「像后台管理系统」，所以：底色带一点点暖灰（#F5F8FD
-   里那点灰紫），辅色用暖杏 #E08A5B 把温度拉回来，成功态用 teal
-   #0F9C8E 与主蓝拉开色相，免得「成功/主色一片蓝」分不清。 */
+/* ── 0.4 主题三：澄蓝（靛蓝海风）────────────────────────────────────────
+   v5.0.8：底色从近白冷灰压到明显的雾蓝（#E7EFFA），主色深到靛蓝
+   （#1D4ED8，对白字 6.70:1），辅色用暖陶土把冷感拉回来。
+   旧版「蓝得像后台」的问题，主要靠底色与卡片一起偏蓝来解决，不是靠加装饰。 */
 :root[data-theme="ocean"] {
-  --paper: #f5f8fd;
-  --paper-2: #e9f0fa;
-  --paper-3: #dee8f6;
+  --paper: #e7effa;
+  --paper-2: #d8e5f7;
+  --paper-3: #c9daf2;
 
-  --surface: #ffffff;
-  --surface-2: #f9fbff;
-  --surface-3: #eff4fc;
+  --surface: #fbfdff;
+  --surface-2: #f2f8ff;
+  --surface-3: #e1edfb;
 
-  --line: #dfe7f3;
-  --line-strong: #c6d3e8;
-  --line-soft: #ebf1fa;
+  --line: #c5d7ef;
+  --line-strong: #a6c0e2;
+  --line-soft: #d8e6f7;
 
-  --ink: #1b2430;
+  --ink: #142033;
   --ink-inverse: #ffffff;
-  --text: #1b2430;
-  --text-2: #4e5c6e;
-  --muted: #8492a5;
+  --text: #1b2a3d;
+  --text-2: #44576e;
+  --muted: #587089;
 
-  --primary: #2563eb;
-  --primary-dark: #1d4ed8;
-  --primary-soft: #eaf1fe;
-  --primary-line: #c3d6fb;
-  --primary-ink: #1e40af;
+  --primary: #1d4ed8;
+  --primary-dark: #163fb3;
+  --primary-soft: #dbe7fd;
+  --primary-line: #b0c8f7;
+  --primary-ink: #12317d;
 
-  --accent: #e08a5b;
-  --accent-dark: #c06e42;
-  --accent-soft: #fdf0e8;
-  --accent-line: #f3d8c6;
+  --accent: #b95f32;
+  --accent-dark: #93461f;
+  --accent-soft: #f9e5d8;
+  --accent-line: #edcbb5;
 
-  --warn: #b45309;
-  --warn-soft: #fdf3e3;
-  --warn-line: #f0ddbd;
-  --warn-ink: #7c3d06;
+  --warn: #9f5a08;
+  --warn-soft: #fbf0dd;
+  --warn-line: #ebd7b4;
+  --warn-ink: #703c03;
 
-  --danger: #d2453a;
-  --danger-soft: #fcebe9;
-  --danger-line: #f3cfcb;
-  --danger-ink: #a13128;
+  --danger: #bc3f34;
+  --danger-soft: #fae5e2;
+  --danger-line: #edc7c2;
+  --danger-ink: #8f2c23;
 
-  --dot: #e2593f;
-  --glow-1: rgba(37, 99, 235, .12);
-  --glow-2: rgba(224, 138, 91, .12);
-  --bar-bg: rgba(245, 248, 253, .9);
-  --scrim: rgba(25, 34, 48, .42);
-  --media: #0f1622;
+  --dot: #d34e36;
+  --glow-1: rgba(29, 78, 216, .16);
+  --glow-2: rgba(185, 95, 50, .14);
+  --bar-bg: rgba(231, 239, 250, .92);
+  --scrim: rgba(18, 30, 46, .46);
+  --media: #0b1220;
 }
 
 /* ── 0.5 主题四：暖夜（暗色）────────────────────────────────────────────

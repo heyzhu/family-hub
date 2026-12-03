@@ -62,9 +62,9 @@
   const DEFAULT_THEME = 'paper';
   const THEME_KEY = 'fh_theme';
   const THEME_META = {
-    forest: { name: '青野', desc: '清新竹绿', paper: '#f4f8f5' },
-    paper: { name: '米白', desc: '温柔奶油', paper: '#faf7f2' },
-    ocean: { name: '澄蓝', desc: '澄澈海蓝', paper: '#f5f8fd' },
+    forest: { name: '青野', desc: '松林深绿', paper: '#e9f2ec' },
+    paper: { name: '米白', desc: '琥珀奶油', paper: '#f6ebd9' },
+    ocean: { name: '澄蓝', desc: '靛蓝海风', paper: '#e7effa' },
     night: { name: '暖夜', desc: '奶咖夜读', paper: '#2a2220' },
   };
 
@@ -425,6 +425,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     seen: { latest: {}, seen: {} },
     // 月份切换的入场动画方向（'left' / 'right'），由滑动手势设置、render() 消费一次后清空
     calAnim: '',
+    // v5.0.8：页签 / 子视图左右滑动的入场方向，同样由 render() 消费一次后清空
+    swipeAnim: '',
     /* v2.0.0：渲染指纹。「屏幕上这份内容」对应哪份数据 —— 一模一样就不再动 DOM，
        这是「同步不打断输入与视频播放」的第一道闸门。 */
     sig: { calendar: '\u0000', moments: '\u0000', records: '\u0000', me: '\u0000', bills: '\u0000' },
@@ -1040,6 +1042,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     // 月份切换动画是一次性的：在这里消费掉，免得早退分支把它吃掉
     const anim = state.calAnim;
     state.calAnim = '';
+    // v5.0.8：页签 / 子视图的滑动动画同理，只播一次
+    const swipeAnim = state.swipeAnim;
+    state.swipeAnim = '';
+    if (el.classList) {
+      el.classList.remove('swipe-left', 'swipe-right');
+      /* 同一个元素上「先删类再同名加回」浏览器不会重启动画 —— 读一次布局强制回流。
+         只有真的在滑动时才付这个代价，平时渲染不多做一次同步布局。 */
+      if (swipeAnim) void el.offsetWidth;
+    }
 
     const sig = DATA_SIG[state.tab] ? DATA_SIG[state.tab]() : '';
     if (el.dataset.patched === '1' && state.sig[state.tab] === sig) {
@@ -1047,6 +1058,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         const grid = el.querySelector('.cal-grid[data-cal]');
         if (grid) grid.classList.add('anim-' + anim);
       }
+      if (swipeAnim) el.classList.add('swipe-' + swipeAnim);
       growAutos(el);                // 切页签回来时高度可能还没算过（幂等，很便宜）
       paintDots();
       mountArtPlayers();            // v4.26.0：切回动态页签时补挂播放器（已挂的是空操作）
@@ -1078,6 +1090,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     }
 
     restoreInputs(saved);
+    if (swipeAnim) el.classList.add('swipe-' + swipeAnim);
     if (keepScroll !== null && scroller) scroller.scrollTop = keepScroll;
     if (anim) {
       const grid = el.querySelector('.cal-grid[data-cal]');
@@ -2547,6 +2560,31 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   /* ★ v2.0.2 只记支出：收入相关的页签、分类列、示例句全部下线。
      历史收入数据保留在库里（服务端 list 已强制只返回 expense），界面上不再有任何入口。 */
   const BILL_KIND_CN = { expense: '支出' };
+
+  /**
+   * v5.0.8：记账三视图的唯一切换入口。
+   * 原来这段逻辑写在事件委托的 case 里，滑动手势没法复用 ——
+   * 两处各写一份，迟早在「切到统计要不要先拉数据」上分叉。
+   * @param {'chat'|'list'|'stats'} view
+   */
+  async function setBillView(view) {
+    /* v4.12.0：'cal' 已并入统计 —— 老状态（localStorage 里存着 billView='cal' 的人）
+       进来必须落到「统计 → 日历查看」，否则看到的是一张空白筛选页。
+       v5.0.8 收口到本函数：点击与滑动都走这里，重定向只写一份。 */
+    const legacyCal = view === 'cal';
+    let v = legacyCal ? 'stats' : view;
+    if (!['chat', 'list', 'stats'].includes(v)) v = 'chat';
+    state.billView = v;
+    if (legacyCal) state.billStatsView = 'calendar';
+    if (v === 'list' && !state.billListLoaded) await refreshBillList();
+    if (v === 'stats') {
+      if (!state.billStatsLoaded) await refreshBills();
+      if (state.billStatsView === 'calendar' && state.billCalLoaded !== currentBillCalKey()) {
+        await refreshBillCalendar();
+      }
+    }
+    render();
+  }
 
   /** v4.0.0 需求 2：快捷短语的出厂例句（用户没自定义过 / 清空后用它兜底）。
       与服务端 bills.DEFAULT_QUICKS 保持一致 —— 服务端是「我的短语」的唯一数据源。 */
@@ -5887,6 +5925,133 @@ return `
   });
   document.addEventListener('touchcancel', () => { calSwipe.el = null; calSwipe.active = false; });
 
+  /* ═══ v5.0.8：左右滑动切换页签 / 子视图 ═════════════════════════
+     把五个页签和它们的子视图摊平成一条「页面序列」，滑动就是在序列里前后走一格：
+       待办[列表, 日历] → 动态[动态流, 日历] → 记录本[当前, 已归档]
+       → 记账[记账, 明细, 统计] → 我的
+     ★ 组件自身的横向手势优先：日历翻月（.cal-grid[data-cal]）、灯箱、
+       弹窗、视频播放器、输入框里的滑动一律不接管 —— 用户在这些区域里
+       想的是「翻这个组件」，不是「换页」。
+     ★ 只监听 touch：桌面端仍用点击，避免鼠标拖拽误触发。
+     ★ 纵向滚动优先：只有横向位移明显大于纵向（1.4 倍）才激活。 */
+  const SWIPE_TAB_PAGES = {
+    calendar: ['list', 'calendar'],
+    moments: ['feed', 'calendar'],
+    records: [false, true],
+    bills: ['chat', 'list', 'stats'],
+    me: [null],
+  };
+  const TAB_ORDER = ['calendar', 'moments', 'records', 'bills', 'me'];
+  const swipeNav = { x: 0, y: 0, active: false, el: null };
+
+  function swipeValueOf(tab) {
+    if (tab === 'calendar') return state.todoView === 'calendar' ? 'calendar' : 'list';
+    if (tab === 'moments') return state.postView === 'calendar' ? 'calendar' : 'feed';
+    if (tab === 'records') return !!state.recShowArchived;
+    if (tab === 'bills') return ['list', 'stats'].includes(state.billView) ? state.billView : 'chat';
+    return null;
+  }
+
+  function swipePages() {
+    const out = [];
+    for (const tab of TAB_ORDER) {
+      for (const value of SWIPE_TAB_PAGES[tab] || [null]) out.push({ tab, value });
+    }
+    return out;
+  }
+
+  function swipeIndex() {
+    const pages = swipePages();
+    const cur = swipeValueOf(state.tab);
+    const hit = pages.findIndex((p) => p.tab === state.tab && String(p.value) === String(cur));
+    return hit >= 0 ? hit : pages.findIndex((p) => p.tab === state.tab);
+  }
+
+  /** 当前手势是否应该让给组件自己处理 */
+  function swipeYields(target) {
+    if (!target || !target.closest) return true;
+    if (document.querySelector('#modal-root .modal-layer')) return true;
+    return !!target.closest([
+      '#lightbox',
+      '.cal-grid[data-cal]',
+      '.art-video',
+      'input', 'textarea', 'select', '[contenteditable="true"]',
+      '[data-no-swipe]',
+    ].join(','));
+  }
+
+  function applySwipePage(page, dir) {
+    if (!page) return;
+    state.swipeAnim = dir > 0 ? 'left' : 'right';
+    state.tab = page.tab;
+    if (page.tab === 'calendar') {
+      state.todoView = page.value === 'calendar' ? 'calendar' : 'list';
+      render();
+    } else if (page.tab === 'moments') {
+      state.postView = page.value === 'calendar' ? 'calendar' : 'feed';
+      if (state.postView === 'calendar' && !state.postCalDay) state.postCalDay = todayKey();
+      render();
+    } else if (page.tab === 'records') {
+      const to = !!page.value;
+      if (to === !!state.recShowArchived) {
+        render();
+      } else {
+        state.recShowArchived = to;
+        state.recCategory = '全部';
+        refreshRecords().catch((err) => toast(err.message || '记录本加载失败', 'err'));
+      }
+    } else if (page.tab === 'bills') {
+      setBillView(page.value).catch((err) => toast(err.message || '记账加载失败', 'err'));
+    } else {
+      render();
+    }
+    markTabSeen(page.tab);
+    syncNow({ silent: true });
+  }
+
+  function stepSwipe(dir) {
+    const pages = swipePages();
+    const next = swipeIndex() + dir;
+    if (next < 0 || next >= pages.length) return;   // 首尾不循环：滑到头就停住，避免「怎么都滑不到底」
+    applySwipePage(pages[next], dir);
+  }
+
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || swipeYields(e.target)) {
+      swipeNav.el = null;
+      swipeNav.active = false;
+      return;
+    }
+    swipeNav.el = e.target;
+    swipeNav.x = e.touches[0].clientX;
+    swipeNav.y = e.touches[0].clientY;
+    swipeNav.active = false;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!swipeNav.el || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - swipeNav.x;
+    const dy = e.touches[0].clientY - swipeNav.y;
+    if (!swipeNav.active && Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      swipeNav.active = true;
+    }
+    if (swipeNav.active && e.cancelable) e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener('touchend', (e) => {
+    const active = swipeNav.active;
+    const x0 = swipeNav.x;
+    swipeNav.el = null;
+    swipeNav.active = false;
+    if (!active) return;
+    const t = e.changedTouches && e.changedTouches[0];
+    if (!t) return;
+    const dx = t.clientX - x0;
+    if (Math.abs(dx) < 55) return;                  // 位移太小当成误触
+    stepSwipe(dx < 0 ? 1 : -1);                     // 往左滑 = 下一页
+  });
+  document.addEventListener('touchcancel', () => { swipeNav.el = null; swipeNav.active = false; });
+
   /* ═══ 动态视频（v1.9.0） ═══════════════════════════════ */
 
   /* v4.10.0：视频上限后台可配（settings.upload_video_max_mb 经 /api/config 下发 videoMaxMb） */
@@ -9076,20 +9241,8 @@ return `
       case 'bill-view': {
         // 这几个按钮挂在 .segmented 上，值在子元素的 data-view 上 → 要回溯一层
         const vb = e.target.closest('[data-view]');
-        if (vb) state.billView = vb.dataset.view || state.billView;
-        // v4.12.0：'cal' 已并入统计，老状态进来时按「统计 → 日历查看」处理
-        if (state.billView === 'cal') { state.billView = 'stats'; state.billStatsView = 'calendar'; }
-        if (state.billView === 'list') {
-          /* v4.22.0 需求 3：数据已在内存里就直接渲染，不再为「切回来看看」发一次请求 */
-          if (!state.billListLoaded) await refreshBillList();
-        }
-        if (state.billView === 'stats') {
-          if (!state.billStatsLoaded) await refreshBills();
-          if (state.billStatsView === 'calendar' && state.billCalLoaded !== currentBillCalKey()) {
-            await refreshBillCalendar();
-          }
-        }
-        render();
+        if (vb && vb.dataset.view === 'cal') state.billStatsView = 'calendar';
+        await setBillView((vb && vb.dataset.view) || state.billView);
         break;
       }
       /* v4.12.0 需求 3：统计下的「筛选查看 / 日历查看」 */

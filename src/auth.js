@@ -198,6 +198,13 @@ function publicUser(row) {
     /* 空串 = 还没选过。前端见到空串就用默认主题，
        这样「老用户第一次登录」和「用户主动选了默认主题」在前端表现一致。 */
     theme: THEMES.includes(String(row.theme || '')) ? String(row.theme) : '',
+    /* ★ v5.0.8：登录接口与 /api/me 必须是同一份用户形态。
+       旧版 publicUser 少了这两个字段，登录后的第一屏会把「已上锁」误判成「未上锁」：
+       /api/records 返回 403 RECORDS_LOCKED，前端静默清空 records，记录本显示「还没有记录」；
+       刷新浏览器走 /api/me（resolveSession 带这两个字段）才变回锁屏。
+       上锁与解锁只认服务端，前端不能靠「字段缺省」猜。 */
+    record_lock_enabled: !!row.record_lock_enabled,
+    record_lock_custom: !!(row.record_lock_enabled && row.record_lock_hash),
     deleted: !!row.deleted,
     created_at: row.created_at,
   };
