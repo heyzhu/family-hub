@@ -621,6 +621,17 @@ async function runScan(now = new Date()) {
     const cands = [];
     for (let i = -1; i <= span; i++) cands.push(shiftDateKey(todayKey, i));
     const isOcc = (k) => Repeat.isOccurrence(t, k) && !repeatEnded(t, k);
+    /* ★ v5.0.9：创建时刻下限 —— 提醒时刻早于「这条待办被创建的那一刻」的落点，
+       一律不补发。
+       原来只看「提醒时刻是否已过 + 48h 窗口 + remind_key 没发过」，于是**刚建**一条
+       重复待办（remind_key 是空的）时，只要它的提醒时刻落在过去（每周三的事今天周四、
+       或事项时间是今天早上但你下午才建），就被当成「漏发」立刻补一封 ——
+       用户刚点保存就收到一条「你迟到了」的提醒。
+       现在以 created_at 为界：创建之前产生的落点不属于「漏发」，只是「那时还不存在」。
+       解析不出 created_at（老库/导入数据）时 createdMs = NaN，**`x < NaN` 恒为 false**，
+       所以用「小于才拦」而不是「大于等于才放行」—— 后者会把老数据的提醒全部误拦掉。
+       行为与改动前完全一致。 */
+    const createdMs = Date.parse(String(t.created_at || ''));
     const pickOne = (keys) => keys
       .filter(isOcc)
       .map((k) => ({
@@ -630,7 +641,8 @@ async function runScan(now = new Date()) {
       }))
       .filter((x) => x.moment
         && x.moment.getTime() <= now.getTime()
-        && now.getTime() - x.moment.getTime() <= WINDOW_MS)
+        && now.getTime() - x.moment.getTime() <= WINDOW_MS
+        && !(x.moment.getTime() < createdMs))
       /* ★ 取**最晚**的那个合格落点，不能取最早的：候选里同时有「昨天」和「今天」时，
          昨天那次已经发过了（remind_key 记着），按升序取会把昨天的落点再补发一遍。
          降序后第一个就是「最近该发的那一次」。 */
@@ -1041,18 +1053,54 @@ async function sendTestMail(to, override = {}) {
   return { to: addr, host: cfg.smtpHost, port: cfg.smtpPort };
 }
 
+/* ── v5.0.9（漏洞 ①）：扫描互斥 ────────────────────────────────
+   ★ 原来为什么会被重入：`start()` 里 `setInterval(tick, 60000)` 传的是一个 async 函数，
+     而 setInterval **不等它跑完**。一轮扫描一旦超过 60 秒（弱网下 SMTP 握手 / 企微接口
+     超时很容易到这个量级），下一轮的 tick 就会**并发**启动第二遍扫描。
+   ★ 并发为什么等于重复发送：`remind_key` / `reminded_at` 是在 `await push.deliver()`
+     **之后**才写回数据库的（见 sendOne）。两个实例读到的都是「还没发过」，
+     于是同一封提醒被发两次 —— 用户看到的就是「同一条待办收到两封邮件」。
+   ★ 修法：整个「待办扫描 + 记录本扫描」放进一把进程级互斥锁。
+     锁被占用时**直接跳过本轮**（下一分钟自然重试），而不是排队 —— 排队反而会让
+     两轮扫描背靠背执行，重复发送的窗口只是被挪后，并没有消失。
+   ★ 管理员在设置里点「重新扫描」走的是同一个入口，所以手动触发也不会和定时器撞车。 */
+let scanning = false;
+
+/** 当前是否有一轮扫描正在跑（管理端用它提示「正在扫描，请稍后再试」） */
+function isScanning() {
+  return scanning;
+}
+
+/**
+ * 带互斥的一轮完整扫描：待办提醒 + 记录本提醒。
+ * 返回 { busy:false, scan, record } 或 { busy:true }（上一轮还没跑完，本轮跳过）。
+ * ★ 出错也必须释放锁（finally），否则一次异常就会让提醒从此再也不扫。
+ */
+async function scanOnce(now = new Date()) {
+  if (scanning) return { busy: true };
+  scanning = true;
+  try {
+    const scan = await runScan(now);
+    const record = await runRecordScan(now);
+    return { busy: false, scan, record };
+  } finally {
+    scanning = false;
+  }
+}
+
 let timer = null;
 /** 启动定时扫描：启动 10 秒后先跑一轮，之后每 60 秒一次 */
 function start() {
   if (timer) return;
   const tick = async () => {
     try {
-      const r = await runScan();
-      if (r.sent) console.log(`[remind] 已发送 ${r.sent} 封待办提醒（收件人 ${r.recipients} 位）`);
-      if (r.errors.length) console.error('[remind] 发送失败：', r.errors.join('；'));
-      if (r.skipped === -2) console.warn('[remind] 未配置发件邮箱或授权码，本轮提醒跳过（请在「家庭设置」里填写并保存）');
+      const r = await scanOnce();
+      if (r.busy) return;                 // 上一轮还没跑完：跳过，绝不并发
+      if (r.scan.sent) console.log(`[remind] 已发送 ${r.scan.sent} 封待办提醒（收件人 ${r.scan.recipients} 位）`);
+      if (r.scan.errors.length) console.error('[remind] 发送失败：', r.scan.errors.join('；'));
+      if (r.scan.skipped === -2) console.warn('[remind] 未配置发件邮箱或授权码，本轮提醒跳过（请在「家庭设置」里填写并保存）');
       // v4.12.0：记录本提醒与待办提醒同一分钟扫描（各自独立判定，互不影响）
-      const rr = await runRecordScan();
+      const rr = r.record;
       if (rr.sent) console.log(`[remind] 已发送 ${rr.sent} 条记录本提醒`);
       if (rr.errors.length) console.error('[remind] 记录本提醒失败：', rr.errors.join('；'));
     } catch (err) {
@@ -1069,6 +1117,8 @@ module.exports = {
   humanDate, wallDateKey, shiftDateKey, recordRemindMoment,
   buildMailText, buildMailHtml, mailLayout, buildMail, todoTemplateVars, occurrenceDone,
   runScan, runRecordScan, resetReminders, rearmFutureReminders, sendTestMail, getStatus, start, EMAIL_RE, TIME_RE,
+  // v5.0.9（漏洞 ①）：带互斥的一轮扫描 + 是否正在扫描（定时器与管理端手动重扫共用同一把锁）
+  scanOnce, isScanning,
   // v4.28.7：提前量「值 + 单位」与结束重复
   localRemindMomentMs, advanceSpecOf, advanceMsOf, advanceLabelOf, advanceLabelOfMs,
   repeatEnded, bumpRepeatSent,

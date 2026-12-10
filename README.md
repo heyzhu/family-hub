@@ -158,4 +158,4 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ## 版本与许可
 
-当前版本 **5.0.8**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。
+当前版本 **5.1.1**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。

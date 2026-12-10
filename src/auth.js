@@ -262,8 +262,26 @@ const LOGIN_MAP_SOFT_CAP = 5000;
 
 const loginKey = (username, ip) => `${String(username || '').trim().toLowerCase()}|${String(ip || '')}`;
 
-/** 测试用：清空失败计数（生产代码不要调用） */
-function resetLoginFail() { LOGIN_FAIL.clear(); }
+/**
+ * v5.1.1：清掉**某个用户名在所有 IP 上**的失败计数。
+ *
+ * 为什么需要：退避键是「用户名|IP」，而管理员重置密码时并不知道对方从哪个网络来过。
+ * 不按用户名清的话，用户拿着刚重置的新密码还要再等最多 10 分钟（换个设备也一样被挡），
+ * 反馈就是「重置了还是登不上、提示密码错太多次」——锁的是旧密码，没有理由继续锁着。
+ * 返回清掉的条目数（测试据此断言）。
+ */
+function clearLoginFailFor(username) {
+  const u = String(username || '').trim().toLowerCase();
+  if (!u) return 0;
+  const prefix = `${u}|`;      // key 形如「用户名|IP」；用户名不含 | ，前缀匹配安全
+  let n = 0;
+  for (const k of LOGIN_FAIL.keys()) {
+    if (k.startsWith(prefix)) { LOGIN_FAIL.delete(k); n++; }
+  }
+  return n;
+}
+
+/** 测试用：清空失败计数（生产代码不要调用） */function resetLoginFail() { LOGIN_FAIL.clear(); }
 
 function pruneLoginFail(now) {
   if (LOGIN_FAIL.size <= LOGIN_MAP_SOFT_CAP) return;
@@ -331,6 +349,9 @@ async function adminResetPassword(actor, targetUserId, newPassword) {
   }
   db.run('UPDATE users SET password_hash = ? WHERE id = ?', [await hashPassword(newPassword), targetUserId]);
   db.run('DELETE FROM sessions WHERE user_id = ?', [targetUserId]);
+  /* v5.1.1：密码已经由管理员换掉，同时解掉「密码错误次数过多」的临时锁 ——
+     锁的是作废的旧密码，继续锁着只会让人以为重置没生效。 */
+  clearLoginFailFor(target.username);
   return publicUser(target);
 }
 
@@ -672,6 +693,7 @@ module.exports = {
   LOGIN_FAIL_MAX,
   LOGIN_LOCK_MS,
   resetLoginFail,
+  clearLoginFailFor,
   hashPassword,
   verifyPassword,
   createSession,

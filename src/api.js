@@ -3890,6 +3890,13 @@ async function handle({ method, pathname, query, body, me, token, recordsKey, ip
       }
     }
     if (is('POST') && second === 'rescan-remind') {
+      /* ★ v5.0.9（漏洞 ①）：有一轮扫描正在跑时**什么都不做**。
+         原来这里无条件先 resetReminders() 再 runScan()：若定时器那一轮正在发送中，
+         「放开标记」正好把正在发的那条重新变成「没发过」，并发的那一轮扫到就会再发一次。
+         所以忙时既不放开、也不重扫，直接告诉管理端「正在扫描」。 */
+      if (reminders.isScanning()) {
+        return { status: 200, json: { ok: false, busy: true, reset: 0, result: null, settings: getSettings() } };
+      }
       // 「重新扫描」：把窗口内被误标为已提醒的待办放开，再立刻跑一轮
       const reset = reminders.resetReminders();
       // 顺手把「内容变更通知」的限流窗口也清掉：被「一分钟 20 封」卡住后
@@ -3897,8 +3904,11 @@ async function handle({ method, pathname, query, body, me, token, recordsKey, ip
       // v4.2.0：连续编辑去重窗口同理 —— 清掉后同一条内容的再次编辑会重新提醒。
       notify.resetRateLimit();
       notify.resetDedupe();
-      const result = await reminders.runScan();
-      return { status: 200, json: { ok: true, reset, result, settings: getSettings() } };
+      // v5.0.9：改走带互斥的入口（与定时器同一把锁），手动重扫不会和定时扫描撞车
+      const out = await reminders.scanOnce();
+      return { status: 200, json: {
+        ok: true, reset, busy: !!out.busy, result: out.scan || null, settings: getSettings(),
+      } };
     }
     if (is('POST') && !second) {
       // ★ 提前天数会改变每条待办的「提醒时刻」。改完之后必须把那些在新规则下

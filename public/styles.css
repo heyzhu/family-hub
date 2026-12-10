@@ -140,9 +140,8 @@ a:hover { color: var(--primary-dark); }
   /* v5.0.8：三套浅色主题改成「整页有色」而不只是按钮有色 ——
      顶部一层很淡的主色光晕，配合各主题更明显的 --paper / --surface，
      换主题时第一屏就能看出来，不用去找按钮。 */
-  background:
-    radial-gradient(120% 52% at 50% -8%, var(--glow-1) 0%, transparent 62%),
-    var(--paper);
+  /* v5.0.9（方案 C）：整页纯平涂 —— 去掉顶部主色光晕，层次只交给 1px 线与留白 */
+  background: var(--paper);
 }
 
 /* ── 顶栏 ───────────────────────────────────────────────────────────
@@ -162,9 +161,39 @@ a:hover { color: var(--primary-dark); }
   backdrop-filter: saturate(180%) blur(14px);
   -webkit-backdrop-filter: saturate(180%) blur(14px);
   /* v5.0.8：顶栏下沿改用主色描边，三套主题各有自己的边线颜色 */
-  border-bottom: 1px solid var(--primary-line);
+  border-bottom: 1px solid var(--line);
 }
 .topbar-left { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+
+/* ═══ 页面大标题区（v5.0.9 · 方案 C） ═══════════════════════════
+   ★ 方案 C 的骨架是「iOS 分组列表」：先由大标题交代「这是哪一页、现在什么情况」，
+     下面才是工具条与内容 —— 页签名不再藏在分段控件里。
+   ★ 刻意不用 .card：它不是卡片，是「贴在页面底色上的一行字」，
+     零阴影、零描边，和内容层零阴影的整体口径一致。
+   ★ 字号跟着视口走：手机上 24px（再大就挤掉一屏），桌面 30px。 */
+.page-hero {
+  padding: 6px var(--sp-6) 10px;
+}
+.hero-title {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.18;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.hero-sub {
+  margin: 4px 0 0;
+  font-size: var(--fs-s);
+  line-height: 1.5;
+  color: var(--muted);
+}
+/* v5.1.0：待办 / 动态两页的大标题已撤掉，「有新内容」那枚强调色小字跟着一起下线
+   （.page-hero / .hero-title / .hero-sub 仍被「我的」页身份区使用）。 */
+@media (min-width: 900px) {
+  .page-hero { padding: 10px var(--sp-6) 12px; }
+  .hero-title { font-size: 30px; font-weight: 700; letter-spacing: -0.02em; }
+}
 /* v4.28.12：顶栏品牌图换成图标文件（与 PWA / 登录页同源）——
    原来这里是个 🏠 emoji + 浅色底，各家系统渲染的 emoji 长得都不一样。 */
 .topbar-logo {
@@ -186,7 +215,7 @@ a:hover { color: var(--primary-dark); }
   overflow: hidden;
   text-overflow: ellipsis;
   /* v5.0.8：站点名用主题主色，换主题时最显眼的一处跟着变 */
-  color: var(--primary-ink);
+  color: var(--text);
 }
 .topbar-right { display: flex; align-items: center; gap: var(--sp-1); }
 
@@ -199,8 +228,8 @@ a:hover { color: var(--primary-dark); }
   color: var(--muted);
   padding: 3px 9px;
   border-radius: var(--r-pill);
-  border: 1px solid var(--line);
-  background: transparent;
+  border: 1px solid transparent;
+  background: var(--surface-2);
   white-space: nowrap;
 }
 .sync-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
@@ -248,7 +277,7 @@ a:hover { color: var(--primary-dark); }
   backdrop-filter: saturate(180%) blur(16px);
   -webkit-backdrop-filter: saturate(180%) blur(16px);
   /* v5.0.8：底栏上沿同样跟主色走，与顶栏形成一套完整的主题边框 */
-  border-top: 1px solid var(--primary-line);
+  border-top: 1px solid var(--line);
 }
 .tabbar button {
   flex: 1;
@@ -278,7 +307,7 @@ a:hover { color: var(--primary-dark); }
   transition: opacity var(--t-fast) var(--ease);
 }
 .tabbar button .ti svg { display: block; width: 20px; height: 20px; }
-.tabbar button.on { color: var(--primary); font-weight: 600; background: var(--primary-soft); }
+.tabbar button.on { color: var(--primary); font-weight: 600; background: transparent; }
 .tabbar button.on .ti { opacity: 1; }
 
 /* 品牌区：只在桌面端出现（见 §7 的 ≥1024px 断点） */
@@ -329,6 +358,49 @@ a:hover { color: var(--primary-dark); }
 .btn-block { width: 100%; min-height: var(--h-lg); font-size: var(--fs-l); }
 .btn-sm { min-height: var(--h-sm); padding: 0 11px; font-size: var(--fs-s); border-radius: 9px; gap: 4px; }
 .btn-more { width: 100%; margin-top: var(--sp-3); }
+
+/* ── 3.2 提交按钮置忙（v5.1.1 · 需求 1：卡顿时连点会重复发内容）───────────
+   点下去要有**当场可见**的反应：禁用 + 一个转圈，请求结束（成功或失败）复原。
+   ★ 文字与图标用 color:transparent 藏 —— 它们**仍然占位**，按钮宽度不跳；
+     再用 > * 的 visibility 兜一层，避免有图标写死了 fill 而露出半截。
+   ★ 转圈颜色由 --busy-ring 决定：主按钮上是反白、浅底按钮上是墨色。
+   ★ 实底按钮禁用时全局会切成中性灰底（.btn-primary:disabled）—— 那是「不能点」，
+     而这里是「正在提交」，两件事。所以置忙时把原色还回来，圆环已经说明了状态。 */
+[data-busy="1"] {
+  position: relative;
+  pointer-events: none;
+  color: transparent !important;
+}
+[data-busy="1"] > * { visibility: hidden; }
+[data-busy="1"]:disabled { opacity: 1; }
+.btn-primary[data-busy="1"]:disabled {
+  background: var(--primary);
+  border-color: transparent;
+  box-shadow: var(--shadow-s);
+}
+.btn-danger[data-busy="1"]:disabled {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+.btn-primary[data-busy="1"] { --busy-ring: var(--ink-inverse); }
+.btn-danger[data-busy="1"] { --busy-ring: var(--danger-ink); }
+[data-busy="1"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid var(--busy-ring, var(--text-2));
+  border-top-color: transparent;
+  animation: busySpin .62s linear infinite;
+}
+@keyframes busySpin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  /* 关掉动画的人也要看得出「在忙」：留一个静态缺口环 */
+  [data-busy="1"]::after { animation: none; border-top-color: var(--busy-ring, var(--text-2)); opacity: .55; }
+}
 
 /* ── 统一线性图标（方案 A）────────────────────────────────────────────
    ★ 存在的理由：emoji 的字形由系统字体决定，同一枚 ✍️ 在 Windows / macOS /
@@ -479,7 +551,7 @@ button:disabled:hover { background: var(--surface); }
   display: flex;
   gap: 3px;
   padding: 3px;
-  background: var(--surface-3);
+  background: var(--surface-2);
   border-radius: var(--r-s);
 }
 .segmented button {
@@ -520,7 +592,7 @@ button:disabled:hover { background: var(--surface); }
 /* ── 3.3 标签（筛选胶囊）───────────────────────────────────────────── */
 .chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .chip {
-  border: 1px solid var(--line-strong);
+  border: 1px solid transparent;
   background: var(--surface-2);
   border-radius: var(--r-pill);
   padding: 4px 11px;
@@ -533,7 +605,7 @@ button:disabled:hover { background: var(--surface); }
 .chip:hover { border-color: var(--primary-line); color: var(--primary-ink); background: var(--primary-soft); }
 .chip.on { background: var(--primary); border-color: var(--primary); color: var(--ink-inverse); font-weight: 600; }
 .chip.on:hover { color: var(--ink-inverse); }
-.chip.chip-edit { color: var(--muted); border-style: dashed; }
+.chip.chip-edit { color: var(--muted); border-style: dashed; border-color: var(--line-strong); }
 .chip .ico { width: 14px; height: 14px; vertical-align: -3px; }
 /* v4.28.2：参与人里「不在指定可见成员名单」的家人 —— 灰掉且不可点。
    用 off 类而不是 disabled 样式（div 上 disabled 无效，但按钮上默认样式太淡），
@@ -912,7 +984,7 @@ select.inp-compact { padding-right: 26px; }
   font-size: var(--fs-s);
   font-weight: 700;
   /* v5.0.8：分区标题跟主题主色走，卡片内部也能看出这套主题的色相 */
-  color: var(--primary-ink);
+  color: var(--text-2);
   letter-spacing: .02em;
 }
 .count-pill {
@@ -1060,8 +1132,10 @@ select.inp-compact { padding-right: 26px; }
   gap: var(--sp-3);
   height: 40px;
   padding: 0 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface-2);
+  /* v5.0.9（方案 C）：分区抬头从「浅底色条」退成「纯文字」——
+     iOS 分组列表的组标题就是一行小字，不占色块。 */
+  border-bottom: none;
+  background: transparent;
 }
 .sec-ico {
   font-size: var(--fs-l);
@@ -1368,7 +1442,7 @@ select.inp-compact { padding-right: 26px; }
 .ai-params {
   margin-top: var(--sp-6);
   padding-top: var(--sp-4);
-  border-top: 1px dashed var(--line);
+  border-top: 1px solid var(--line);
 }
 .ai-params .repeat-toggle { padding: 2px 0; }
 .ai-params.open .repeat-toggle { margin-bottom: var(--sp-4); }
@@ -1483,18 +1557,18 @@ select.inp-compact { padding-right: 26px; }
   border: 1px solid var(--line-soft);
 }
 .theme-swatch i { flex: 1; }
-.theme-swatch.f-forest i:nth-child(1) { background: #0b7a57; }
-.theme-swatch.f-forest i:nth-child(2) { background: #e3f3ec; }
-.theme-swatch.f-forest i:nth-child(3) { background: #c97b4a; }
-.theme-swatch.f-paper i:nth-child(1) { background: #8f6539; }
-.theme-swatch.f-paper i:nth-child(2) { background: #f3ece1; }
-.theme-swatch.f-paper i:nth-child(3) { background: #7c9082; }
-.theme-swatch.f-ocean i:nth-child(1) { background: #2563eb; }
-.theme-swatch.f-ocean i:nth-child(2) { background: #eaf1fe; }
-.theme-swatch.f-ocean i:nth-child(3) { background: #e08a5b; }
-.theme-swatch.f-night i:nth-child(1) { background: #dca36c; }
-.theme-swatch.f-night i:nth-child(2) { background: #453c39; }
-.theme-swatch.f-night i:nth-child(3) { background: #96b49d; }
+.theme-swatch.f-forest i:nth-child(1) { background: #15803d; }
+.theme-swatch.f-forest i:nth-child(2) { background: #f3f5f3; }
+.theme-swatch.f-forest i:nth-child(3) { background: #b45309; }
+.theme-swatch.f-paper i:nth-child(1) { background: #c2410c; }
+.theme-swatch.f-paper i:nth-child(2) { background: #f5f3f1; }
+.theme-swatch.f-paper i:nth-child(3) { background: #0f766e; }
+.theme-swatch.f-ocean i:nth-child(1) { background: #0a63e0; }
+.theme-swatch.f-ocean i:nth-child(2) { background: #f4f6f9; }
+.theme-swatch.f-ocean i:nth-child(3) { background: #c2410c; }
+.theme-swatch.f-night i:nth-child(1) { background: #ff9f5a; }
+.theme-swatch.f-night i:nth-child(2) { background: #1c1c1e; }
+.theme-swatch.f-night i:nth-child(3) { background: #5eead4; }
 .theme-name {
   display: flex;
   align-items: center;
@@ -1693,7 +1767,7 @@ select.inp-compact { padding-right: 26px; }
   justify-content: space-between;
   gap: var(--sp-4);
   padding-bottom: var(--sp-4);
-  border-bottom: 1px dashed var(--line);
+  border-bottom: 1px solid var(--line);
   margin-bottom: var(--sp-4);
 }
 .day-date { display: flex; align-items: baseline; gap: var(--sp-3); flex-wrap: wrap; min-width: 0; }
@@ -1841,9 +1915,9 @@ select.inp-compact { padding-right: 26px; }
   /* 12px 是「emoji 还认得出形状」的下限：11px 时 ⏰ 🔁 会糊成色块 */
   font-size: 12px;
   line-height: 1;
-  background: var(--surface-2);
-  color: var(--text-2);
-  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
   /* ★ v4.28.15：角标现在是 <button>（手机上点它才能展开含义）。
      按钮自带字体族与外观，不重置的话 +N 那格会用系统 UI 字体、字重也不一样；
      appearance 不关掉时 iOS 会给它加一层圆角高光。 */
@@ -1861,14 +1935,17 @@ select.inp-compact { padding-right: 26px; }
   inset: -5px 0;
 }
 .tcg-more { font-size: var(--fs-2xs); color: var(--muted); }
+/* v5.0.9：仅自己 / 稍后 / 已结束 三枚没有专属色，跟随次要色即可 */
+.tcg-priv { color: var(--primary); }
+.tcg-low, .tcg-ended { color: var(--muted); }
 /* v4.28.13 需求 1：角标的「显示几个」改成断点行为，不再由 JS 切片决定。
    手机（默认）：第 4 个起收进 +N —— 窄屏里五个角标会把标题挤成一条缝；
    PC（≥1024）：全部铺开，+N 退场 —— 桌面一行有 800px 宽，5 个角标才 105px。 */
 .tcg-extra { display: none; }
-.tcg-high { color: var(--danger-ink); background: var(--danger-soft); border-color: var(--danger-line); }
-.tcg-urge { color: var(--warn-ink); background: var(--warn-soft); border-color: var(--warn-line); }
-.tcg-adv { color: var(--accent-dark); background: var(--accent-soft); border-color: var(--accent-line); }
-.tcg-rec { color: var(--accent-dark); background: var(--accent-soft); border-color: var(--accent-line); }
+.tcg-high { color: var(--danger); }
+.tcg-urge { color: var(--warn); }
+.tcg-adv { color: var(--accent); }
+.tcg-rec { color: var(--accent); }
 /* 只有真的挂了角标才给标题让位，没角标的待办别白白少一截。
    让多少按角标个数算（--cn 由渲染时写进 .t-body）：1 个 21px、3 个 63px ——
    写死一个 62px 会让「只有一个角标」的标题白白少掉半行字。
@@ -1877,7 +1954,7 @@ select.inp-compact { padding-right: 26px; }
 .todo.has-corner .t-title { padding-right: calc(var(--cn, 1) * 21px + 2px); }
 .t-title {
   font-size: var(--fs-m);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 19px;
   /* v4.28.8：「列表项内容自动换行并完整显示」—— 去掉三行截断。
      标题是这条待办的全部信息，被省略号吃掉半句时用户必须点进去才知道写的什么。
@@ -1916,7 +1993,12 @@ select.inp-compact { padding-right: 26px; }
   word-break: break-word;
 }
 .t-tags { display: none; }
-.todo .badge { font-size: 10.5px; padding: 0 6px; }
+.todo .badge { font-size: 11px; padding: 0; background: none; }
+.todo .badge.repeat { color: var(--primary); }
+.todo .badge.urge { color: var(--warn); }
+.todo .badge.priv { color: var(--warn); }
+.todo .badge.p-high { color: var(--danger); }
+.todo .badge.p-low { color: var(--muted); }
 /* 重复事项：左侧一道辅色竖线，一眼区分「周期性」与「一次性」 */
 .todo-repeat { border-left: 3px solid var(--accent); }
 .todo-repeat .t-title { font-weight: 600; }
@@ -1970,6 +2052,37 @@ select.inp-compact { padding-right: 26px; }
   min-width: 0;
 }
 .todo-filter-row .segmented { flex: 0 1 auto; min-width: 0; }
+/* v5.0.9（方案 C）：筛选改成胶囊后的容器 —— 三个胶囊一条，窄屏允许换行而不是压扁 */
+.todo-filter-row .chip-row {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* ═══ 待办时间分组（v5.0.9 · 方案 C）══════════════════════════════
+   ★ 组标题是「一行纯文字 + 计数」，不占色块 —— 与 .sec-head 同一口径。
+   ★ 组与组之间靠 1px 发丝线分开；组内条目仍用原来的 .todo + .todo 分隔线。 */
+.todo-group + .todo-group { margin-top: var(--sp-3); }
+.todo-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 8px 4px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--muted);
+}
+/* 「已逾期」是全页最该被看见的一组 —— 用警示色点一下标题（正文仍是中性色） */
+.todo-group[data-group="over"] .todo-group-head { color: var(--warn); }
+.todo-group-n {
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--muted);
+  opacity: .8;
+}
 /* v4.28.8：「未完成 X / 共 Y」—— 贴在三个页签右侧的一句小字。
    不是徽标、不占按钮位：它是一句说明，读的时候不该抢筛选按钮的注意力。 */
 .todo-count-mini {
@@ -2007,14 +2120,14 @@ select.inp-compact { padding-right: 26px; }
 
 /* 已过期徽标：只对一次性事项出现 */
 .todo .badge.expired {
-  background: var(--danger-soft);
+  background: none;
   color: var(--danger);
   font-weight: 600;
 }
 /* v4.28.8：重复系列已结束。中性灰而不是红色 —— 这是「按计划收尾了」，不是故障。 */
 .todo .badge.ended {
-  background: var(--surface-3);
-  color: var(--text-2);
+  background: none;
+  color: var(--muted);
   font-weight: 600;
 }
 
@@ -2034,7 +2147,7 @@ input, select, textarea { max-width: 100%; box-sizing: border-box; }
 @media (max-width: 390px) {
   /* 320~390px：搜索框不再保底 150px，先让分段按钮占住位置 */
   .list-tools .grow { min-width: 0; }
-  .todo-filter-row .segmented button { padding: 0 8px; font-size: var(--fs-xs); }
+  .todo-filter-row .chip { padding: 4px 8px; font-size: var(--fs-2xs); }
   /* 「未完成 X / 共 Y」在 320px 上收一档，别把放大镜挤下去 */
   .todo-count-mini { font-size: 10.5px; }
 }
@@ -2243,7 +2356,7 @@ input, select, textarea { max-width: 100%; box-sizing: border-box; }
   flex-wrap: nowrap;
   margin-top: var(--sp-4);
   padding-top: var(--sp-4);
-  border-top: 1px dashed var(--line);
+  border-top: 1px solid var(--line);
 }
 /* v4.13.0（问题 4）：发帖面板的操作区 + 表情面板 + 草稿保存进度。
    ★ 草稿提示用「小圆点闪一下 + 文案」表示正在保存，落盘后变成具体时刻 ——
@@ -2546,7 +2659,7 @@ body.is-img-drag .thumb { touch-action: none; }
 .post-tags { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-3); }
 
 /* 评论 / 点赞 / 一起写 */
-.comments { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: 1px dashed var(--line); }
+.comments { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: 1px solid var(--line); }
 .comment-list { margin-bottom: var(--sp-2); }
 .comment { display: flex; gap: var(--sp-3); padding: 5px 0; font-size: var(--fs-s); }
 .comment .avatar { width: 24px; height: 24px; font-size: var(--fs-2xs); }
@@ -2638,7 +2751,7 @@ body.is-img-drag .thumb { touch-action: none; }
   flex-wrap: wrap;
   margin-top: var(--sp-3);
   padding-top: var(--sp-2);
-  border-top: 1px dashed var(--line);
+  border-top: 1px solid var(--line);
   font-size: var(--fs-xs);
   color: var(--muted);
 }
@@ -2646,17 +2759,17 @@ body.is-img-drag .thumb { touch-action: none; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  background: none;
+  background: var(--surface-2);
   border: 0;
   cursor: pointer;
   font-family: inherit;
   font-size: var(--fs-s);
   color: var(--muted);
-  padding: 2px 0;
+  padding: 4px 10px; border-radius: var(--r-s);
   transition: color var(--t-fast) var(--ease);
 }
 .like-btn:hover { color: var(--danger); }
-.like-btn.on { color: var(--danger); font-weight: 600; }
+.like-btn.on { color: var(--danger); font-weight: 600; background: var(--danger-soft); }
 .like-names { min-width: 0; word-break: break-word; }
 
 /* 一起写（家人共创）：视觉上是主卡里的一个「浅色内嵌区」 */
@@ -2669,7 +2782,7 @@ body.is-img-drag .thumb { touch-action: none; }
 }
 .contrib-title { font-size: var(--fs-xs); color: var(--muted); margin-bottom: var(--sp-2); }
 .contrib { display: flex; gap: var(--sp-3); align-items: flex-start; padding: 7px 0; }
-.contrib + .contrib { border-top: 1px dashed var(--line); }
+.contrib + .contrib { border-top: 1px solid var(--line); }
 .contrib .avatar { width: 24px; height: 24px; font-size: var(--fs-2xs); flex: none; }
 .contrib-body { flex: 1; min-width: 0; }
 .contrib-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
@@ -2740,7 +2853,7 @@ body.is-img-drag .thumb { touch-action: none; }
   box-shadow: var(--shadow-s);
   transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
-.rec:hover { border-color: var(--line-strong); box-shadow: var(--shadow-m); }
+.rec:hover { border-color: var(--line-strong); }
 .rec-head { display: flex; align-items: flex-start; gap: var(--sp-3); flex: none; }
 .rec-title {
   flex: 1;
@@ -3071,7 +3184,7 @@ body.is-img-drag .thumb { touch-action: none; }
   justify-content: space-between;
   gap: var(--sp-4);
   padding: 9px 0;
-  border-top: 1px dashed var(--line);
+  border-top: 1px solid var(--line);
 }
 .dup-row:first-of-type { border-top: 0; }
 .dup-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -3123,7 +3236,7 @@ body.is-img-drag .thumb { touch-action: none; }
 .sb-row b { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
 .sb-row b.in { color: var(--accent-dark); }
 .sb-row b.out { color: var(--danger-ink); }
-.sb-net { margin-top: 3px; padding-top: 5px; border-top: 1px dashed var(--line); }
+.sb-net { margin-top: 3px; padding-top: 5px; border-top: 1px solid var(--line); }
 .sb-badge {
   display: inline-block;
   margin-right: 6px;
@@ -3220,8 +3333,17 @@ body.is-img-drag .thumb { touch-action: none; }
    这样「不展开也知道现在是什么状态」—— 折叠不等于隐藏信息。 */
 .bill-fold { padding: 0; overflow: hidden; }
 .bill-fold + .bill-fold { margin-top: var(--sp-3); }
+/* ═══ 「我的」页分组列表（v5.0.9 · 方案 C）═══════════════════════════
+   ★ 八个设置分区从「八张独立卡」改成「一张卡里的八行」—— iOS 分组列表的骨架。
+     原来一屏八张卡加八个间隙，视觉层级被间隙切碎；现在白底 / 圆角 / 描边只出现一次，
+     行与行之间靠 1px 发丝线分开。
+   ★ .me-fold / .fold-head / .fold-body 三个钩子原样保留（测试按它们定位），
+     展开后的正文仍在该行下方，只是外面少了一层卡。 */
+.me-group { padding: 0; overflow: hidden; }
 .me-fold { padding: 0; overflow: hidden; }
+/* 分组卡之外若还有 .me-fold（历史结构）仍按原样留间距；卡内靠 1px 线，不留间隙 */
 .me-fold + .me-fold { margin-top: var(--sp-3); }
+.me-group .me-fold + .me-fold { margin-top: 0; border-top: 1px solid var(--line); }
 .fold-head {
   display: flex;
   align-items: center;
@@ -3321,11 +3443,13 @@ body.is-img-drag .thumb { touch-action: none; }
    顶部一张身份卡 + 若干分组卡，每组一个统一高度的标题条。 */
 .me-card { padding: 0; }
 /* v4.28.1 需求 2：身份卡放大一档（头像 64、昵称 20px），
-   右边只留一个「改昵称」—— 其余入口都在下面的「个人资料」里，不在这张卡上重复。 */
-.me-head { display: flex; align-items: center; gap: var(--sp-6); padding: 20px 18px; }
-.me-head .avatar { width: 64px; height: 64px; font-size: 25px; }
+   右边只留一个「改昵称」—— 其余入口都在下面的「个人资料」里，不在这张卡上重复。
+   v5.0.9（方案 C）：这一块从「一张卡」改成「页面大标题区」—— 不再是卡片，
+   昵称升级成 h1 级大标题（.hero-title），与待办 / 动态两页的大标题同一套字号。 */
+.me-head { display: flex; align-items: center; gap: var(--sp-6); padding: 0; }
+.me-head .avatar { width: 56px; height: 56px; font-size: 22px; }
 .me-head .who { flex: 1; min-width: 0; }
-.me-head .who b { font-size: var(--fs-2xl); letter-spacing: .01em; }
+.me-head .who b.hero-title { display: block; font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
 .me-head .who div { font-size: var(--fs-xs); color: var(--muted); margin-top: 1px; }
 /* 账号 + 身份徽章：一行扫完「我是谁、是不是管理员、记录本锁没锁」 */
 .me-head .who .me-sub {
@@ -3336,6 +3460,10 @@ body.is-img-drag .thumb { touch-action: none; }
   margin-top: 6px;
 }
 .me-head .who .me-handle { color: var(--text-2); }
+@media (min-width: 900px) {
+  .me-head .avatar { width: 64px; height: 64px; font-size: 25px; }
+  .me-head .who b.hero-title { font-size: 30px; font-weight: 700; letter-spacing: -0.02em; }
+}
 
 /* ── 5.7.1 个人资料（v4.28.1 需求 2）────────────────────────────────
    「简洁、大气」落在三件事上：留白够、层级清、整行可点。
@@ -3376,14 +3504,15 @@ body.is-img-drag .thumb { touch-action: none; }
 .prof-item:focus-visible { outline: none; box-shadow: inset var(--ring); }
 .pi-ico {
   flex: none;
-  width: 34px;
-  height: 34px;
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  border-radius: 11px;
-  background: var(--surface-3);
-  font-size: 15px;
+  justify-content: flex-start;
+  border-radius: 0;
+  background: none;
+  color: var(--primary);
+  font-size: 19px;
   line-height: 1;
 }
 .pi-main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
@@ -4154,7 +4283,9 @@ body.kb-active .main { padding-bottom: calc(var(--kb, 0px) + 40px); }
   /* 选中项：浅色底 + 左侧 3px 指示条。指示条用 ::before，
      和红点 ::after 各占一边，互不干扰。 */
   .tabbar button.on {
-    background: var(--primary-soft);
+    /* v5.0.9（方案 C）：选中项不再铺主色浅底 —— 强调只留给左侧那根 3px 指示条，
+       底色用与内容卡片同级的白/深灰，让侧栏和正文是同一套语言。 */
+    background: var(--surface);
     color: var(--primary-ink);
     font-weight: 600;
   }

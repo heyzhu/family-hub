@@ -225,7 +225,10 @@ async function confirm({ username, code, password } = {}) {
   db.run('DELETE FROM password_resets WHERE user_id = ?', [row.id]);
   // 密码变了 → 所有旧会话失效（换设备重新登录，符合直觉也更安全）
   db.run('DELETE FROM sessions WHERE user_id = ?', [row.id]);
-  if (typeof auth.resetLoginFail === 'function') auth.resetLoginFail();   // 顺手解开「密码错太多次」的锁
+  /* v5.1.1：只解**这个人**的锁（原来是把全局表清空，顺手给别人也解了）。
+     老服务端没有这个导出时退回原来的全清，行为不至于断掉。 */
+  if (typeof auth.clearLoginFailFor === 'function') auth.clearLoginFailFor(row.username);
+  else if (typeof auth.resetLoginFail === 'function') auth.resetLoginFail();
   return { ok: true, username: row.username };
 }
 

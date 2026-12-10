@@ -62,10 +62,10 @@
   const DEFAULT_THEME = 'paper';
   const THEME_KEY = 'fh_theme';
   const THEME_META = {
-    forest: { name: '青野', desc: '松林深绿', paper: '#e9f2ec' },
-    paper: { name: '米白', desc: '琥珀奶油', paper: '#f6ebd9' },
-    ocean: { name: '澄蓝', desc: '靛蓝海风', paper: '#e7effa' },
-    night: { name: '暖夜', desc: '奶咖夜读', paper: '#2a2220' },
+    forest: { name: '青野', desc: '草木青绿', paper: '#f3f5f3' },
+    paper: { name: '米白', desc: '暖橙米白', paper: '#f5f3f1' },
+    ocean: { name: '澄蓝', desc: '靛蓝海风', paper: '#f4f6f9' },
+    night: { name: '暖夜', desc: '纯黑夜读', paper: '#000000' },
   };
 
   /** 脏值一律回落到默认主题：宁可显示默认色，也不要整页没有变量可用 */
@@ -234,30 +234,146 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     try { return sessionStorage.getItem('fh-records-key') || ''; } catch { return ''; }
   }
 
+  /* ── 提交去重（v5.0.9 · 第 4 项：弱网 / 手机卡顿不重复创建）─────
+     两个层次，缺一不可：
+       ① **连点**：同一次提交还在飞行中时，再点一次不该再发一个请求 ——
+          这里直接复用同一个 Promise，第二次点击等于「等第一次的结果」。
+       ② **超时重试**：请求其实已经到服务端、只是响应慢或丢了，用户再点一次 ——
+          这时前端无法知道服务端有没有创建过，只能带**同一个幂等键**让服务端回放首次结果。
+     键的生命周期：意图开始时生成；**成功**或**服务端明确回了错误**后作废（那已经是下一次意图）；
+     只有「网络层失败」（fetch 抛错，结果未知）时保留，供用户重试时复用。 */
+  const inflightSubmits = new Map();   // 意图 → 正在飞行的 Promise
+  const idemKeys = new Map();          // 意图 → 幂等键
+
+  function newIdemKey() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    } catch { /* 老浏览器没有 randomUUID，走下面的拼串 */ }
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  /** 这个提交意图当前是否正在飞行（调用方用它跳过重复的收尾动作） */
+  function isSubmitting(scope) {
+    return inflightSubmits.has(scope);
+  }
+
+  /* 一次提交要发**多个**请求时（批量入账），上面的 inflight 只能管住单条请求，
+     所以再给一个显式的「整段动作」锁：begin 返回 false 就说明上一击还没跑完。 */
+  const submitLocks = new Set();
+  function beginSubmit(scope) {
+    if (submitLocks.has(scope)) return false;
+    submitLocks.add(scope);
+    return true;
+  }
+  function endSubmit(scope) {
+    submitLocks.delete(scope);
+  }
+
+  /* ── 提交按钮置忙（v5.1.1 · 需求 1）──────────────────────────
+     弱网 / 手机卡顿时，点一下没有反应就会连点几下。后端靠幂等键 + inflight 复用
+     已经不会重复建，但**界面上**必须当场给出「已经收到了」的反馈，否则用户只会
+     点得更狠。所以：写请求发出前把这颗按钮禁用 + 转圈，请求结束（成功或失败）恢复。
+     ★ 认领是「一次性」的：一次点击只会挂住一颗按钮，避免多点几下之后几个按钮
+       一起转圈；认领后立刻把记录清空。
+     ★ 勾选 / 点赞 / 折叠 / 切页签这类「点了就该立刻见效果」的动作跳过（BUSY_SKIP），
+       它们本来就快，加禁用只会让快速连勾变钝。 */
+  const BUSY_SKIP = /(?:^|-)toggle$|^post-like|like$|fold$|^theme-pick$|^pick-|^seg-|^tab-/;
+  const BTN_MIN_BUSY = 350;      // 最短可见时长：快到瞬时的请求也不让转圈闪一下就没
+  let pendingClick = null;       // { el, at } —— 最近一次点击的控件，等写请求来认领
+
+  function isWriteOpt(o) {
+    const m = o && o.method ? String(o.method).toUpperCase() : 'GET';
+    return m !== 'GET' && m !== 'HEAD';
+  }
+
+  /** 取走「刚点的那颗按钮」；不符合条件（太旧、已离屏、在跳过名单里）就当没有 */
+  function claimClickBtn() {
+    const p = pendingClick;
+    if (!p) return null;
+    pendingClick = null;                     // 一次点击只认领一颗
+    if (!p.el || !p.el.isConnected) return null;
+    if (Date.now() - p.at > 1500) return null;   // 早就点完了，别张冠李戴
+    const act = (p.el.dataset && p.el.dataset.act) || '';
+    if (BUSY_SKIP.test(act)) return null;
+    return p.el;
+  }
+
+  function markBusy(el, on, immediate) {
+    if (!el) return;
+    if (on) {
+      if (el.dataset.busy === '1') return;
+      el._busyAt = Date.now();
+      el._busyWasDisabled = !!el.disabled;
+      el.dataset.busy = '1';
+      el.setAttribute('aria-busy', 'true');
+      if ('disabled' in el) el.disabled = true;
+      return;
+    }
+    const restore = () => {
+      if (!el) return;
+      delete el.dataset.busy;
+      el.removeAttribute('aria-busy');
+      if ('disabled' in el) el.disabled = !!el._busyWasDisabled;
+    };
+    /* v5.1.1：失败时**立刻**恢复 —— 用户多半是要马上重试（输错密码、网断了），
+       让他再等 350ms 只是白等。成功则保一个最短时长，免得快到看不见的请求闪一下。 */
+    if (immediate) { restore(); return; }
+    const wait = Math.max(0, BTN_MIN_BUSY - (Date.now() - (el._busyAt || 0)));
+    if (wait) setTimeout(restore, wait); else restore();
+  }
+
   async function api(path, options) {
     const opts = options || {};
+    const scope = opts.idem || '';
+    /* v5.1.1（需求 1）：写请求发出前认领刚点的那颗按钮 → 禁用 + 转圈 */
+    const btn = isWriteOpt(opts) ? claimClickBtn() : null;
+    if (btn) markBusy(btn, true);
+    if (scope && inflightSubmits.has(scope)) {
+      /* 同一意图已经在飞：第二次点击等于「等第一次的结果」，但它自己那颗按钮也要转 */
+      const flying = inflightSubmits.get(scope);
+      if (btn) { flying.then(() => markBusy(btn, false), () => markBusy(btn, false, true)); }
+      return flying;
+    }
     const headers = opts.body !== undefined ? { 'Content-Type': 'application/json' } : {};
     const rk = recordsKey();
     if (rk) headers['x-records-key'] = rk;
+    if (scope) {
+      let key = idemKeys.get(scope);
+      if (!key) { key = newIdemKey(); idemKeys.set(scope, key); }
+      headers['X-Idempotency-Key'] = key;
+    }
     /* ★ API_BASE：网关模式下接口必须带前缀（v4.20.0，审查 S-1b）。
        所有请求都从这一个出口发出去 —— 新增接口不必再关心部署形态。 */
-    const res = await fetch(API_BASE + path, {
-      method: opts.method || 'GET',
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    const text = await res.text();
-    let data = null;
-    if (text) { try { data = JSON.parse(text); } catch { data = null; } }
-    if (!res.ok) {
-      const err = new Error((data && data.error) || `请求失败（${res.status}）`);
-      err.status = res.status;
-      err.data = data;
-      throw err;
+    const req = (async () => {
+      const res = await fetch(API_BASE + path, {
+        method: opts.method || 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      let data = null;
+      if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+      if (!res.ok) {
+        /* 服务端明确回了错：这次意图确定没成功，键作废，下一次点击重新生成 */
+        if (scope) idemKeys.delete(scope);
+        const err = new Error((data && data.error) || `请求失败（${res.status}）`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      if (scope) idemKeys.delete(scope);   // 成功：意图已完成
+      return data;
+    })();
+    if (scope) {
+      inflightSubmits.set(scope, req);
+      const done = () => { if (inflightSubmits.get(scope) === req) inflightSubmits.delete(scope); };
+      req.then(done, done);
     }
-    return data;
+    /* v5.1.1：无论成功失败都把按钮解除忙碌 —— 失败也要能再点一次 */
+    if (btn) { req.then(() => markBusy(btn, false), () => markBusy(btn, false, true)); }
+    return req;
   }
 
   /* ── 带进度的上传（v2.0.0，需求 6） ──────────────────────
@@ -265,12 +381,28 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        （ReadableStream 的 duplex 只在部分浏览器可用，且拿不到已发送字节数）。
        `XMLHttpRequest.upload.onprogress` 是唯一稳定可靠的路子。
        其余请求继续走上面的 fetch —— 不为了一件小事把整套网络层换掉。 */
-  function xhrUpload(path, body, onProgress) {
-    return new Promise((resolve, reject) => {
+  function xhrUpload(path, body, onProgress, idemScope) {
+    /* v5.0.9（第 4 项）：上传同样带幂等键 —— 卡顿时同一张图被传两遍会白占两份磁盘，
+       而文件名由服务端生成、内容一模一样，回放同一个地址没有任何副作用。 */
+    const scope = idemScope || '';
+    const btn = claimClickBtn();               // v5.1.1：上传同样置忙
+    if (btn) markBusy(btn, true);
+    if (scope && inflightSubmits.has(scope)) {
+      const flying = inflightSubmits.get(scope);
+      if (btn) { flying.then(() => markBusy(btn, false), () => markBusy(btn, false, true)); }
+      return flying;
+    }
+    let key = '';
+    if (scope) {
+      key = idemKeys.get(scope) || newIdemKey();
+      idemKeys.set(scope, key);
+    }
+    const req = new Promise((resolve, reject) => {
       let xhr = null;
       try { xhr = new XMLHttpRequest(); } catch { reject(new Error('当前浏览器不支持上传进度')); return; }
       xhr.open('POST', API_BASE + path, true);
       xhr.setRequestHeader('Content-Type', 'application/json');
+      if (key) xhr.setRequestHeader('X-Idempotency-Key', key);
       const rk = recordsKey();
       if (rk) xhr.setRequestHeader('x-records-key', rk);
       xhr.upload.onprogress = (ev) => {
@@ -279,17 +411,31 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       xhr.onload = () => {
         let data = null;
         try { data = JSON.parse(xhr.responseText || 'null'); } catch { data = null; }
-        if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (scope) idemKeys.delete(scope);          // 成功：这次意图已完成
+          resolve(data);
+          return;
+        }
+        if (scope) idemKeys.delete(scope);            // 服务端明确回了错：键作废
         const err = new Error((data && data.error) || `上传失败（${xhr.status}）`);
         err.status = xhr.status;
         err.data = data;
         reject(err);
       };
+      /* 网络层失败（结果未知）时**保留**幂等键：用户重试时服务端能回放，不会传第二遍 */
       xhr.onerror = () => reject(new Error('网络中断，上传失败'));
       xhr.ontimeout = () => reject(new Error('上传超时'));
       xhr.onabort = () => reject(new Error('上传已取消'));
       xhr.send(JSON.stringify(body));
     });
+    if (scope) {
+      inflightSubmits.set(scope, req);
+      const done = () => { if (inflightSubmits.get(scope) === req) inflightSubmits.delete(scope); };
+      req.then(done, done);
+    }
+    /* v5.1.1：无论成功失败都把按钮解除忙碌 —— 失败也要能再点一次 */
+    if (btn) { req.then(() => markBusy(btn, false), () => markBusy(btn, false, true)); }
+    return req;
   }
 
   /**
@@ -881,7 +1027,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     records: () => JSON.stringify([state.records, state.recQuery, state.recCategory,
       /* v4.28.9 需求 8：记录本搜索框的展开 / 收起 */
       state.recSearchOpen,
-      state.recShowArchived, state.recHidden]),
+      state.recShowArchived, state.recHidden,
+      /* v5.1.1：锁屏显隐由「本人是否开启访问密码」决定（recordsLocked）。
+         不进指纹的话，刚开启密码就切到记录本时数据没变 → render 早退 → 锁屏不出现，
+         用户会看到一片空白（e2e 就是在这一步超时的）。 */
+      state.me ? state.me.record_lock_enabled : null,
+      /* v5.1.1：解锁凭证（sessionStorage）同样决定锁屏显隐。
+         不放进指纹的话，解锁后 refreshRecords 拉回的还是空数组 → 指纹没变 → render 早退，
+         锁屏就一直挂在那里（e2e「解锁后记录本渲染」超时）。 */
+      recordsKey() ? 1 : 0]),
     /* v4.11.0：state.theme 必须进指纹 —— 换主题是「界面状态」变化，
        不进的话那次 render 会因为「数据没变」被早退，卡片上的选中态不会动。 */
     me: () => JSON.stringify([state.me, state.theme, state.members, state.settings, state.prefs, state.wecom,
@@ -1599,6 +1753,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     }));
   }
 
+  /* v5.1.0：待办 / 动态两页顶部的「大标题 + 副标题」按需求撤掉 —— 页签名在
+     顶栏与页签里已经交代过一次，再来一行 h1 只是把首屏内容又往下推一屏。
+     「我的」页的昵称大标题保留（那是身份区，不是页名重复）。 */
+
   /* v4.9.0 需求 3：日历页签顶部的视图切换工具条 —— 交互与动态模块的
      「动态流 / 按日历看」完全一致（seg-mini 分段 + 右侧主操作按钮）。 */
   function todoToolsHtml() {
@@ -1612,6 +1770,49 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <button type="button" class="btn-primary btn-sm" data-act="todo-new"><span class="ico ico-todo-new" aria-hidden="true"></span>待办</button>
         </div>
       </div>`;
+  }
+
+  /* ═══ 待办时间分组（v5.0.9 · 方案 C）═══════════════════════════════
+     ★ 为什么分：原来一屏十几条待办平铺在一起，「昨天就该做的」和「下个月的」
+       长得一模一样，全靠每条自己那行小日期扫读。分组后第一眼就知道「有几件已经拖了」。
+     ★ 分组口径：
+       · 已逾期 = 事项日期早于今天；
+       · 今天   = 事项日期就是今天；
+       · 之后   = 晚于今天，或没有日期（一句话速记那种）。
+       重复事项按**今天这个落点**（rowOccDate）算 —— 它今天要处理，就该在「今天」里，
+       不能因为基准日是去年就被扔进「已逾期」。
+     ★ 每一组仍然包在**同一张卡**里（不用 .card）：待办页有断言按
+       #view-calendar .card 的顺序定位列表卡，多出几张卡会把顺序挤歪；
+       而「一张卡内多行 + 1px 线」本来就是方案 C 的骨架。
+     ★ 已完成的事项不单独成组：它照自己的日期落在对应组里，
+       分组回答的是「什么时候的事」，完成与否由筛选管。 */
+  function todoGroups(list) {
+    const today = todayKey();
+    const over = [];
+    const todayList = [];
+    const later = [];
+    for (const t of list) {
+      const d = String(t.rowOccDate || t.date || '');
+      if (d && d < today) over.push(t);
+      else if (d && d === today) todayList.push(t);
+      else later.push(t);
+    }
+    return [
+      { key: 'over', label: '已逾期', items: over },
+      { key: 'today', label: '今天', items: todayList },
+      { key: 'later', label: '之后', items: later },
+    ].filter((g) => g.items.length);
+  }
+
+  function todoGroupsHtml(list) {
+    const groups = todoGroups(list);
+    /* 只有一组时不加组标题 —— 一屏就三五条时，「今天」两个字是纯噪音。 */
+    if (groups.length < 2) return list.map((t) => todoHtml(t)).join('');
+    return groups.map((g) => `
+      <div class="todo-group" data-group="${g.key}">
+        <div class="todo-group-head">${g.label}<span class="todo-group-n">${g.items.length}</span></div>
+        ${g.items.map((t) => todoHtml(t)).join('')}
+      </div>`).join('');
   }
 
   function todoListHtml() {
@@ -1631,10 +1832,13 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     return `
       <div class="card card-pad todo-list-card list-only">
         <div class="list-tools todo-filter-row">
-          <div class="segmented" data-act="todo-filter">
-            <button type="button" data-filter="all" class="${state.todoFilter === 'all' ? 'on' : ''}">全部</button>
-            <button type="button" data-filter="pending" class="${state.todoFilter === 'pending' ? 'on' : ''}">未完成</button>
-            <button type="button" data-filter="done" class="${state.todoFilter === 'done' ? 'on' : ''}">已完成</button>
+          <!-- v5.0.9（方案 C）：筛选从分段控件改成胶囊 —— 分段控件的「灰底 + 白块」
+               是一块实心色板，在零阴影的界面上比内容还重；胶囊只在自己被选中时才铺色。
+               data-act / data-filter / .on 三个钩子原样保留。 -->
+          <div class="chip-row" data-act="todo-filter">
+            <button type="button" class="chip${state.todoFilter === 'all' ? ' on' : ''}" data-filter="all">全部</button>
+            <button type="button" class="chip${state.todoFilter === 'pending' ? ' on' : ''}" data-filter="pending">未完成</button>
+            <button type="button" class="chip${state.todoFilter === 'done' ? ' on' : ''}" data-filter="done">已完成</button>
           </div>
           <span class="todo-count-mini" title="全部 ${all.length} 条，其中 ${undone} 条还没完成">未完成 ${undone} / 共 ${all.length}</span>
           <button type="button" class="btn-icon todo-search-toggle${searchOpen ? ' on' : ''}"
@@ -1645,7 +1849,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           placeholder: '搜索待办', value: state.todoQuery,
         })}</div>` : ''}
         ${shown.length
-          ? shown.map((t) => todoHtml(t)).join('')
+          ? todoGroupsHtml(shown)
           : '<div class="empty"><span class="em">📝</span>没有符合条件的待办</div>'}
         ${rest > 0 ? `<button type="button" class="btn-ghost btn-more" data-act="todo-more">加载更多（还有 ${rest} 条）</button>` : ''}
         ${state.todoTruncated
@@ -3584,7 +3788,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     keepBillFocus();          // ★ 先抢回焦点再进入等待：此时还在用户手势任务里，键盘不会收
     render();
     try {
-      const out = await api('/api/bills/chat', { method: 'POST', body: { text: t, confirm: !!o.confirm } });
+      const out = await api('/api/bills/chat', { method: 'POST', body: { text: t, confirm: !!o.confirm }, idem: 'bill-chat' });
 
       /* ★ 防误点重复：服务端发现「短时间内刚记过一笔相同方向、相同金额」时**不入库**，
          只回一个 needConfirm，由这里问一句 —— 用户确认后带 confirm 再发一次。
@@ -3830,6 +4034,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   async function saveBillDraft() {
     const d = state.billOcrDraft;
     if (!d) return;
+    if (isSubmitting('bill-draft-save')) return;   // v5.0.9：连点保护
     collectBillDraft();
     const yuan = Number(String(d.amount).replace(/[^\d.]/g, ''));
     if (!Number.isFinite(yuan) || yuan <= 0) { toast('请填写大于 0 的金额', 'err'); return; }
@@ -3851,13 +4056,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
            「改字段 + insertBill + 草稿标记 submitted」。成功后从草稿箱移除。 */
         const out = await api('/api/bills/drafts', {
           method: 'POST',
+          idem: 'bill-draft-save',
           body: { id: d.draftId, amount: yuan, category: d.category, note: d.note, platform: d.platform || '', spentOn: d.date },
         });
         if (out.alert && out.alert.over) toast(`「${out.alert.category}」本月已达预算`, 'err');
         state.billServerDrafts = state.billServerDrafts.filter((x) => x.id !== d.draftId);
         toast('草稿已入账', 'ok');
       } else {
-        const out = await api('/api/bills', { method: 'POST', body: { ...body, source: 'ocr', raw: d.text } });
+        const out = await api('/api/bills', { method: 'POST', body: { ...body, source: 'ocr', raw: d.text }, idem: 'bill-draft-save' });
         // v4.0.0：手动入库的系统气泡随响应带回 → 存进本地聊天缓存
         appendBillChat(out.chat);
         // v4.3.2 需求 1：疑似重复入账的提示（单条入账路径）
@@ -3963,17 +4169,31 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   async function saveBillOcrItems() {
     const d = state.billOcrItems;
     if (!d) return;
+    /* v5.0.9：整批动作的连点保护（一次要发多条请求，单条去重管不住整批） */
+    if (!beginSubmit('bill-ocr-batch')) return;
+    try {
+      await runBillOcrBatch(d);
+    } finally {
+      endSubmit('bill-ocr-batch');
+    }
+  }
+
+  async function runBillOcrBatch(d) {
     collectOcrItems();
     const rows = d.rows.filter((r) => r.on);
     if (!rows.length) { toast('先勾选要记账的条目', 'err'); return; }
     let done = 0;
     const failed = [];
-    for (const r of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
       const yuan = Number(String(r.amount).replace(/[^\d.]/g, ''));
       if (!Number.isFinite(yuan) || yuan <= 0) { failed.push(`「${r.note || '未命名'}」金额不对`); continue; }
       try {
+        /* v5.0.9：每一笔一个独立的幂等意图 —— 批量入账中途卡住再点一次，
+           已经入账的那几笔会被服务端回放，不会重复入账。 */
         const out = await api('/api/bills', {
           method: 'POST',
+          idem: `bill-ocr-${i}`,
           body: { kind: 'expense', amount: yuan, category: r.category, note: r.note, platform: r.platform,
             spentOn: r.date, source: 'ocr', raw: d.text },
         });
@@ -4531,6 +4751,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     } catch {
       state.wecom = null;
     }
+    freshAt.wecom = Date.now();     // v5.1.1：失败也记 —— 别让弱网时每轮都重试这一项
   }
 
   /* v4.10.0（差异 #42）：「关于与系统状态」的数据（进「我的」页时随其它数据一起拉） */
@@ -4541,6 +4762,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     } catch {
       state.systemStatus = null;
     }
+    freshAt.sys = Date.now();       // v5.1.1：同上，失败也记，避免弱网时反复重试
   }
 
   /* ── v4.5.0 需求 5：企业微信配置弹窗 ───────────────────
@@ -4698,8 +4920,11 @@ const open = !!(state.meOpen && state.meOpen[key]);
 /* 图标已经是 HTML（<span class="ico ...">）时给容器加 sec-ico-svg：
    .sec-ico 默认 grayscale(1)+opacity .55，单类覆盖不了那两条，必须双类。 */
 const svgIcon = /^<span class="ico /.test(icon);
+/* v5.0.9（方案 C）：这一行不再是「一张独立的卡」，而是**一张分组卡里的一行** ——
+   外层 .me-group 负责白底 / 圆角 / 描边，行与行之间只靠 1px 线分开（iOS 分组列表）。
+   所以这里去掉 card 类；.me-fold 与 .fold-body 两个钩子原样保留（测试按它们定位）。 */
 return `
-<section class="card sec me-fold${open ? ' open' : ''}${extraCls ? ' ' + extraCls : ''}">
+<section class="sec me-fold${open ? ' open' : ''}${extraCls ? ' ' + extraCls : ''}">
 <button type="button" class="fold-head" data-act="me-fold" data-key="${key}" aria-expanded="${open ? 'true' : 'false'}">
 <span class="sec-ico${svgIcon ? ' sec-ico-svg' : ''}" aria-hidden="true">${icon}</span>
           <span class="sec-title">${esc(title)}</span>
@@ -5003,22 +5228,23 @@ return `
         <input type="file" accept="application/json,.json" class="hidden" id="restore-file">`;
 
     return `
-      <div class="card me-card">
+      <!-- v5.0.9（方案 C）：这一块就是「我的」页的大标题区 —— 昵称放大成 h1，
+           身份徽章与锁状态跟在下面一行；头像、.who b、data-act 全部原样保留。 -->
+      <div class="page-hero me-hero">
         <div class="me-head">
           <button type="button" class="avatar-btn" data-act="me-avatar" title="点击更换头像">
             ${avatarHtml(me.display_name, 'me-avatar')}
             <span class="avatar-pen" aria-hidden="true">✎</span>
           </button>
           <div class="who">
-            <b>${esc(me.display_name)}</b>
+            <b class="hero-title">${esc(me.display_name)}</b>
             <!-- ★ v4.28.1 需求 2：身份、锁状态做成一枚枚小徽章摆在账号后面，
                  比原来一句「@mama · 管理员」更容易扫读。 -->
-            <div class="me-sub"><span class="me-handle">@${esc(me.username)}</span>${me.is_admin
+            <div class="me-sub hero-sub"><span class="me-handle">@${esc(me.username)}</span>${me.is_admin
               ? '<span class="badge cat">管理员</span>' : ''}${lockOn
               ? '<span class="badge priv"><span class="ico ico-vis-private" aria-hidden="true"></span>记录本已上锁</span>' : ''}</div>
           </div>
-          <button type="button" class="btn-ghost btn-sm" data-act="me-rename">改昵称</button>
-        </div>
+      </div>
       </div>
 
       <!-- ① 外观主题：**唯一不折叠**的分区（需求原文）。
@@ -5038,6 +5264,9 @@ return `
         </div>
       </section>
 
+      <!-- v5.0.9（方案 C）：八个设置分区收进**一张**分组卡，行与行之间只靠 1px 线分开
+           （iOS 分组列表）。原来每区一张卡、一屏八张卡加八个间隙，层级被间隙切碎了。 -->
+      <div class="card me-group">
       ${meFold('profile', '<span class="ico ico-user" aria-hidden="true"></span>', '个人资料',
         `${esc(me.display_name)} · @${esc(me.username)}`, profileBody)}
 
@@ -5071,6 +5300,7 @@ return `
       ${me.is_admin ? meFold('backup', '<span class="ico ico-database" aria-hidden="true"></span>', '数据备份', '导出 / 恢复', backupBody) : ''}
 
       ${meFold('system', '<span class="ico ico-info" aria-hidden="true"></span>', '系统状态', `v${esc((state.config && state.config.version) || '?')}`, systemStatusHtml(s, g, cfg))}
+      </div>
 
       <div class="app-foot">${brandFootHtml()}</div>`;
   }
@@ -6006,7 +6236,7 @@ return `
       render();
     }
     markTabSeen(page.tab);
-    syncNow({ silent: true });
+    syncNow({ silent: true, tabSwitch: page.tab });    // 左右滑动切页同理
   }
 
   function stepSwipe(dir) {
@@ -6077,7 +6307,7 @@ return `
     const coverDataUrl = await captureVideoCover(file);
     const out = await xhrUpload('/api/upload-video', {
       name: file.name, dataUrl, cover: coverDataUrl || '',
-    }, onProgress);
+    }, onProgress, uploadScope('video', file));
     /* 服务端没接住侧车封面（例如视频端点是旧版）时，退回「单独上传一张图」的老路子，
        至少还能写进 posts.video_covers 映射里，别让封面就这么丢了。 */
     let cover = out && out.cover ? String(out.cover) : '';
@@ -7360,6 +7590,9 @@ return `
 
   async function saveTodo(id) {
     const layer = $('#modal-layer');
+    /* v5.0.9（第 4 项）：连点保护 —— 上一击还在飞就直接忽略这一次，
+       否则卡顿时用户多点一下就会多出一条待办。 */
+    if (isSubmitting('todo-save')) return;
     /* v4.28.7：简洁模式 = 一句话待办。它只提交标题，其余走「今天起、每天提醒」的默认，
        与服务端 / 微信那边的 quick 语义完全一致。 */
     const simple = layer.dataset.mode !== 'detail';
@@ -7448,8 +7681,8 @@ return `
     const recSrc = simple ? 0 : (Number(layer.dataset.recordId) || 0);
     if (recSrc) body.recordId = recSrc;
     try {
-      if (id) await api('/api/todos/' + id, { method: 'PATCH', body });
-      else await api('/api/todos', { method: 'POST', body });
+      if (id) await api('/api/todos/' + id, { method: 'PATCH', body, idem: 'todo-save' });
+      else await api('/api/todos', { method: 'POST', body, idem: 'todo-save' });
       /* v4.28.10 需求 4：存成功就清掉草稿 —— 不然下次打开又带出这条已经存过的内容。
          v4.28.15：编辑态清的是这一条自己的键（fh-todo-draft-edit-<id>）。 */
       layer.dataset.todoCommitted = '1';     // 别再被 closeModal 写回来
@@ -7644,9 +7877,16 @@ return `
     /^image\//.test(String(file.type || '')) ||
     /\.(jpe?g|png|gif|webp|bmp|avif|heic|heif|tiff?|ico)$/i.test(String(file.name || ''));
 
+  /** 上传去重的意图键：同名 + 同大小 + 同修改时间 = 同一个文件，算同一次上传意图。
+      刻意**不**用内容哈希：几十 MB 的视频在手机上算哈希本身就要好几秒。 */
+  function uploadScope(kind, file) {
+    if (!file) return '';
+    return `upload-${kind}-${file.name}-${file.size}-${file.lastModified || 0}`;
+  }
+
   async function uploadImage(file, onProgress) {
     const dataUrl = await prepareImageData(file);
-    const out = await xhrUpload('/api/upload', { name: file.name, dataUrl }, onProgress);
+    const out = await xhrUpload('/api/upload', { name: file.name, dataUrl }, onProgress, uploadScope('image', file));
     return out.path;
   }
 
@@ -7697,7 +7937,7 @@ return `
     }
     const body = { name: file.name, dataUrl };
     if (cover) body.cover = cover;
-    return xhrUpload('/api/upload-file', body, onProgress);
+    return xhrUpload('/api/upload-file', body, onProgress, uploadScope('file', file));
   }
 
   /* ═══ 数据读取 ═══════════════════════════════════════════ */
@@ -7803,10 +8043,15 @@ return `
       toast(err.message || '解锁失败', 'err');
     }
   }
+  /* v5.1.1：各类数据的「上次拉到的时间」。「我的」页据此决定这一轮还要不要拉 ——
+     成员、偏好这类几分钟都不变的数据没必要每 12 秒重拉一遍。 */
+  const freshAt = Object.create(null);
+
   async function refreshMembers() {
     const out = await api('/api/members');
     state.members = out.members;
     refreshAvatarMap();
+    freshAt.members = Date.now();
   }
 
   /* v2.0.0：个人通知偏好。所有人都能读 —— 非管理员只是不能改全局，
@@ -7815,6 +8060,7 @@ return `
     const out = await api('/api/prefs');
     state.prefs = out.prefs || {};
     state.prefsGlobal = out.global || null;
+    freshAt.prefs = Date.now();
   }
 
   /* v2.0.0：记账。bootstrap 一次拿回分类 / 预算 / 额度 / 统计 / 我的快捷短语，少发几个来回。 */
@@ -7952,47 +8198,144 @@ return `
     saveBillDrafts();
   }
 
+  /* ── 同步（v5.1.1 · 需求 4：弱网下同步慢、而且太频繁）──────────────
+     四个毛病，一起改：
+       ① **太频繁**：轮询固定 12s；再加上 focus / visibilitychange / online / 切页签
+          四个监听各发一轮 —— 手机切回页面时 focus 与 visibilitychange 会连着触发，
+          同一秒内能把同一份数据拉三遍。
+       ② **慢**：每个版块的几个接口是串行 await，弱网下一个来回 800ms，
+          四个接口就叠成三四秒。它们本来互不依赖，没有理由排队。
+       ③ **越点越慢**：界面没有「还要多久」的信号，用户只会反复点刷新，
+          每点一次又多一轮请求。
+       ④ **「我的」页最重**：每轮都要拉 6 个接口（成员/偏好/企微/系统状态/待办/红点），
+          其中大半是「几分钟都不会变」的东西。
+     做法：被动触发 3 秒节流 + 同一时刻只跑一轮；请求并行；轮询间隔按上一轮耗时自适应；
+          「我的」页的慢数据按各自的新鲜度窗口拉。 */
+  const SYNC_GAP = 3000;        // 被动触发（轮询/切页签/回到前台）的最小间隔
+  let syncInFlight = null;      // 正在跑的那一轮
+  let syncLastAt = 0;           // 上一轮**开始**的时间（不是结束）
+  let syncLastTab = '';         // 上一轮同步的是哪一页（换页签就不节流）
+
   async function syncNow(opts) {
     const o = opts || {};
     if (!state.me) return;
+    /* 同一时刻只跑一轮。被动触发直接搭车（省一次往返）；主动点刷新则等它跑完再来，
+       否则两轮会同时改同一份 state，后写的那轮可能把刚拉到的结果覆盖成旧的。 */
+    if (syncInFlight) {
+      /* 只有「同一时刻的重复被动触发」才搭车（focus + visibilitychange 这种）。
+         换页签与手动刷新必须等上一轮结束再**真的跑一轮** —— 搭车拿到的是上一页的数据，
+         切过来会看到空屏或旧列表（记录本锁屏、账单列表都踩过）。 */
+      if (!o.force && !o.tabSwitch) return syncInFlight;
+      try { await syncInFlight; } catch { /* 上一轮的失败不挡这一轮 */ }
+    }
+    /* v5.1.1：换页签不节流 —— 拉的是另一批接口，不存在「重复发同一份请求」，
+       而且用户刚点进来就该看到这一页的最新数据（否则会看到上一轮的旧列表）。
+       节流只合并「同一页签、同一时刻」的重复触发（focus + visibilitychange）。 */
+    const tabChanged = !!o.tabSwitch && o.tabSwitch !== syncLastTab;
+    if (!o.force && !tabChanged && Date.now() - syncLastAt < SYNC_GAP) return;
+    syncLastAt = Date.now();
+    syncLastTab = state.tab;
+    const t0 = Date.now();
     setSync('busy');
-    try {
-      if (state.tab === 'calendar') await refreshTodos({ incremental: !!o.poll });
-      else if (state.tab === 'moments') await refreshPosts();
-      else if (state.tab === 'records') await refreshRecords();
-      else if (state.tab === 'bills') {
-        await refreshBills(); await refreshBillList(); await refreshBillChat();
-        await refreshBillServerDrafts();          // v4.9.0 需求 1：微信草稿箱
-        if (state.billView === 'cal') await refreshBillCalendar();  // v4.9.0 需求 2
-        render();
+    const job = (async () => {
+      try {
+        if (state.tab === 'calendar') await refreshTodos({ incremental: !!o.poll });
+        else if (state.tab === 'moments') await refreshPosts();
+        else if (state.tab === 'records') await refreshRecords();
+        else if (state.tab === 'bills') {
+          /* v5.1.1：四个接口互不依赖，并行发 —— 弱网下的差距就是一个 RTT 变四个 RTT */
+          await Promise.all([
+            refreshBills(), refreshBillList(), refreshBillChat(), refreshBillServerDrafts(),
+            state.billView === 'cal' ? refreshBillCalendar() : null,
+          ].filter(Boolean));
+          render();
+        } else if (state.tab === 'me') {
+          /* v5.1.1：按新鲜度取，不再每轮把「几分钟都不会变」的一起拉一遍。
+             成员 / 偏好 60s，管理员设置 60s，系统状态与企微 5 分钟。 */
+          const jobs = [];
+          const stale = (k, ms) => Date.now() - (freshAt[k] || 0) > ms;
+          if (stale('members', 60000)) jobs.push(refreshMembers());
+          if (stale('prefs', 60000)) jobs.push(refreshPrefs());
+          if (state.me.is_admin && stale('settings', 60000)) jobs.push(refreshSettings());
+          if (stale('sys', 300000)) jobs.push(refreshSystemStatus());
+          if (state.me.is_admin && stale('wecom', 300000)) jobs.push(refreshWecom());
+          if (jobs.length) await Promise.all(jobs);
+          render();
+        }
+        else {
+          await Promise.all([
+            refreshMembers(), refreshPrefs(), refreshWecom(), refreshSystemStatus(),
+            refreshTodos({ incremental: !!o.poll }),
+          ]);
+          render();
+        }
+        state.lastSyncAt = Date.now();
+        setSync('idle');
+        /* v1.9.0：顺手刷新红点状态；当前正在看的版块有新内容就直接标记已读
+           （用户正盯着它看，亮着红点反而莫名其妙），只是别为此多发请求。
+           v5.1.1：不再 await —— 红点是锦上添花，弱网下多等一个来回就是几百毫秒，
+           用户等的是内容本身。 */
+        refreshSeen().then(() => {
+          if (unreadMap()[TAB_KIND[state.tab]]) return markTabSeen(state.tab);
+          return null;
+        }).catch(() => { /* 红点不重要，失败就算了 */ });
+      } catch (err) {
+        if (err.status === 401) { handleLogoutLocally(); return; }
+        setSync('offline');
+        if (!o.silent) toast(err.message || '同步失败', 'err');
       }
-      else { await refreshMembers(); await refreshPrefs(); await refreshWecom(); await refreshSystemStatus(); await refreshTodos({ incremental: !!o.poll }); render(); }
-      state.lastSyncAt = Date.now();
-      setSync('idle');
-      // v1.9.0：顺手刷新红点状态；当前正在看的版块有新内容就直接标记已读
-      //（用户正盯着它看，亮着红点反而莫名其妙），只是别为此多发请求。
-      await refreshSeen();
-      if (unreadMap()[TAB_KIND[state.tab]]) await markTabSeen(state.tab);
-    } catch (err) {
-      if (err.status === 401) { handleLogoutLocally(); return; }
-      setSync('offline');
-      if (!o.silent) toast(err.message || '同步失败', 'err');
+    })();
+    syncInFlight = job;
+    try { await job; } finally {
+      if (syncInFlight === job) syncInFlight = null;
+      adaptPollGap(Date.now() - t0);
+      /* v5.1.1：轮询是 setTimeout 链，任一环「跳过」（busy / 弹窗 / 后台）都要有人接上，
+         否则链就断了 —— 统一在这里兜：没有待跑的定时器、页面可见、已登录，就排下一轮。 */
+      if (!pollTimer && state.me && document.visibilityState === 'visible') schedulePoll(pollGap);
     }
   }
 
+  /* 轮询间隔自适应：本次同步超过 8 秒（弱网 / 服务端慢）就拉长一档，
+     顺畅时再慢慢收回来。上下限 12s ~ 60s —— 家庭场景没必要更快，
+     但也不能慢到「家人发的待办五分钟才出现」。 */
+  function adaptPollGap(ms) {
+    if (ms > 8000) pollGap = Math.min(POLL_MAX, Math.round(pollGap * 1.7));
+    else if (ms < 1200) pollGap = Math.max(POLL_MIN, Math.round(pollGap * 0.85));
+  }
+
   let pollTimer = null;
-  function startPolling() {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible' && !$('#modal-layer')) {
-        /* ★ v4.3.2 需求 3：上一轮同步还没跑完就跳过这一轮。
-           打包成 fpk 后接口变慢时，12 秒一次的轮询会**互相叠加** ——
-           几次刷新与重绘挤在一起，观感就是「界面一顿一顿的」。
-           只跳过自动轮询，用户主动触发的同步一律照跑（下拉刷新点了就得有反应）。 */
-        if (state.sync === 'busy') return;
-        syncNow({ silent: true, poll: true });
+  let pollGap = 15000;          // 当前轮询间隔（由 adaptPollGap 自适应调整）
+  const POLL_MIN = 12000;
+  const POLL_MAX = 60000;
+
+  /* v5.1.1：原来用 setInterval(12000)，间隔写死、页面隐藏也不停表。
+     改成 setTimeout 链：每轮结束再排下一轮，间隔取当前自适应值 ——
+     弱网下自然变慢，就不会出现「上一轮还没回来，下一轮又发出去」的叠加。 */
+  function stopPolling() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function schedulePoll(delay) {
+    stopPolling();
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      /* 页面不可见 / 有弹窗开着：这一轮不拉数据，但过几秒再看一眼 ——
+         否则关掉弹窗后要等满一个周期才恢复同步。 */
+      if (document.visibilityState !== 'visible' || $('#modal-layer')) {
+        schedulePoll(5000);
+        return;
       }
-    }, 12000);
+      /* ★ v4.3.2 需求 3：上一轮还在跑就跳过，别叠加（主动刷新不受此限）。
+         v5.1.1：这里**不重排** —— 由正在跑的那一轮在 finally 里接上链；
+         两边都排会排出两条并行的轮询链，越跑越密。 */
+      if (state.sync === 'busy') return;
+      /* syncNow 自己会兜住错误（401 会走登出），链在它的 finally 里续上 */
+      Promise.resolve(syncNow({ silent: true, poll: true })).catch(() => { /* 已由 syncNow 处理 */ });
+    }, delay);
+  }
+
+  function startPolling() {
+    schedulePoll(pollGap);
   }
 
   /* ═══ 登录 / 注册 / 启动 ═════════════════════════════════ */
@@ -8099,6 +8442,7 @@ return `
     } catch (err) {
       if (err.status !== 403) throw err;
     }
+    freshAt.settings = Date.now();     // v5.1.1：供「我的」页的新鲜度判断
   }
 
   function handleLogoutLocally() {
@@ -8108,7 +8452,7 @@ return `
     state.records = [];
     state.members = [];
     try { sessionStorage.removeItem('fh-records-key'); } catch { /* 忽略 */ }
-    if (pollTimer) clearInterval(pollTimer);
+    stopPolling();          // v5.1.1：轮询已改成 setTimeout 链，统一走这里
     closeModal();
     showScreen('auth');
   }
@@ -8116,16 +8460,40 @@ return `
   async function boot() {
     bindAvatarFallback();
     loadBillDrafts();   // v4.1.0：草稿箱先水合，进主界面就能看到
+    /* v5.0.9（C 项）：/api/config 与 /api/me **并行**。
+       原来是先 await config、再 await me —— 两个请求一前一后，白白多等一个 RTT
+       （弱网/穿透下每次往返都可能是几百毫秒）。config 是纯静态配置、me 是会话校验，
+       两者互不依赖，没有先后约束。
+       ★ 但 applyConfig 必须仍在 enterApp 之前完成：enterApp 会用到它算出的东西。
+       所以这里只把「发请求」并行掉，await 完再按原顺序落地。
+
+       ★★ 并行的代价是「rejection 可能先于 await 发生」：未登录时 /api/me 立刻 401，
+       而此时我们还卡在 await cfgP 上 —— 若不立刻挂 handler，这就是一次
+       unhandledrejection（浏览器控制台报错、测试进程直接崩）。
+       所以 meP 用 then(onOk, onErr) 当场转成「结果对象」，Promise 永远不会 reject。 */
+    const cfgP = api('/api/config').then((cfg) => { applyConfig(cfg); }, () => { /* 配置读不到也不阻塞 */ });
+    const meP = api('/api/me').then(
+      (out) => ({ ok: true, out }),
+      (err) => ({ ok: false, err }),
+    );
     try {
-      const cfg = await api('/api/config');
-      applyConfig(cfg);
-    } catch { /* 配置读不到也不阻塞 */ }
-    try {
+      await cfgP;
       // ★ 免登录关键：先验会话，成功就直接进主界面，登录页一次都不出现
-      const out = await api('/api/me');
-      await enterApp(out.user);
+      const r = await meP;
+      /* ★★ v5.0.9：落地前必须先看「这期间是不是已经有人登录了」。
+         并行之后 /api/me 在 t=0 就发出去了，而用户在登录页手快（或自动化脚本
+         立刻提交）时，/api/login 可能**先于** /api/me 的 401 返回 ——
+         这时 enterApp 已经 showScreen('app')，我们再 showScreen('auth')
+         就等于把刚登录成功的人踢回登录页（表现为「登录没反应」）。
+         旧代码串行时 /api/me 发得晚，这个竞态概率低但同样存在；
+         并行只是把它放大到必现。state.me 由 enterApp 第一行写入，是唯一可靠信号。 */
+      if (r.ok) await enterApp(r.out.user);
+      else if (state.me) { /* 期间已登录成功，保持主界面不动 */ }
+      else if (r.err && r.err.status === 401) showScreen('auth');
+      else { showScreen('auth'); authError('无法连接服务器，请稍后重试'); }
     } catch (err) {
-      if (err.status === 401) showScreen('auth');
+      if (state.me) { /* 同上：enterApp 抛错但人已经登录，别覆盖当前界面 */ }
+      else if (err && err.status === 401) handleLogoutLocally();
       else { showScreen('auth'); authError('无法连接服务器，请稍后重试'); }
     }
     state.booted = true;
@@ -8317,14 +8685,23 @@ return `
     render();
     // 点进某个版块就算「看过它了」→ 立刻灭掉它自己的红点（先本地生效，再异步落库）
     markTabSeen(state.tab);
-    syncNow({ silent: true });
+    syncNow({ silent: true, tabSwitch: state.tab });   // v5.1.1：切页签不被 3 秒节流吞
   });
 
-  $('#btn-refresh').addEventListener('click', () => syncNow());
+  /* v5.1.1：手动刷新是「我就要现在看到」，走 force —— 节流与「正在飞」都让路。 */
+  $('#btn-refresh').addEventListener('click', () => syncNow({ force: true }));
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.me) syncNow({ silent: true });
+    if (!state.me) return;
+    if (document.visibilityState === 'visible') {
+      startPolling();                       // 回到前台先把表重新排上
+      syncNow({ silent: true });            // 立刻补一次（3 秒内的重复会被节流吞掉）
+    } else {
+      stopPolling();                        // 后台不轮询：省流量，也省手机电
+    }
   });
+  /* focus / online 与 visibilitychange 在手机上经常**同时**触发，
+     靠 syncNow 的 3 秒节流合并成一次，不再各发一轮。 */
   window.addEventListener('focus', () => { if (state.me) syncNow({ silent: true }); });
   window.addEventListener('online', () => { if (state.me) syncNow({ silent: true }); });
   window.addEventListener('offline', () => setSync('offline'));
@@ -8366,6 +8743,16 @@ return `
   });
 
   /* —— 统一事件委托 —— */
+
+  /* v5.1.1（需求 1）：在**捕获阶段**统一记下「这一下点的是哪颗按钮」。
+     页面里有三个 click 委托（主委托 / 「我的」页动作 / 分段控件），
+     放在捕获阶段就只写一处：业务 handler 各自 await，写请求发出时由 api()
+     认领并置忙，不必每个 handler 都记得自己设一遍。 */
+  document.addEventListener('click', (e) => {
+    const t = e.target;
+    const el = t && t.closest ? t.closest('[data-act]') : null;
+    pendingClick = el ? { el, at: Date.now() } : null;
+  }, true);
 
   document.addEventListener('click', async (e) => {
     // 图片菜单开着时，点菜单以外任意位置先收起
@@ -9501,9 +9888,11 @@ return `
     }
   });
 
-  /* 分段控件的选中态 */
+  /* 分段控件的选中态
+     ★ v5.0.9：待办筛选从 .segmented 换成了 .chip-row（方案 C 的胶囊），
+       所以这里两种容器都要认 —— 漏了 .chip-row 会让三个筛选胶囊点了没反应。 */
   document.addEventListener('click', (e) => {
-    const seg = e.target.closest('.segmented[data-act]');
+    const seg = e.target.closest('.segmented[data-act], .chip-row[data-act]');
     if (!seg) return;
     const btn = e.target.closest('button');
     if (!btn) return;
@@ -10649,6 +11038,7 @@ return `
 
   async function publishPost() {
     const layer = $('#modal-layer');
+    if (isSubmitting('post-create')) return;      // v5.0.9：连点保护
     const ta = document.querySelector('[data-act="compose-text"]');
     const content = (ta ? ta.value : '').trim();
     const images = state.compose.images.map((i) => i.path);
@@ -10667,6 +11057,7 @@ return `
     try {
       await api('/api/posts', {
         method: 'POST',
+        idem: 'post-create',
         body: {
           content, images, videos, tags,
           videoCovers,
@@ -10711,6 +11102,9 @@ return `
   async function sendComment(postId) {
     const input = document.querySelector(`[data-act="comment-input"][data-id="${postId}"]`);
     if (!input) return;
+    /* v5.0.9（第 4 项）：同一条动态下的评论，飞行中不再发第二个请求 */
+    const scope = `comment-${postId}`;
+    if (isSubmitting(scope)) return;
     const form = input.closest('.comment-form');
     const content = input.value.trim();
     if (!content) return;
@@ -10727,7 +11121,7 @@ return `
       if (chip) chip.remove();
     }
     try {
-      await api('/api/comments', { method: 'POST', body: { postId, content, parentId } });
+      await api('/api/comments', { method: 'POST', body: { postId, content, parentId }, idem: scope });
       await refreshPosts();
     } catch (err) {
       input.value = content;
@@ -11179,6 +11573,7 @@ return `
   async function saveContribution(postId, contribId) {
     const layer = $('#modal-layer');
     if (!layer) return;
+    if (isSubmitting('contrib-save')) return;      // v5.0.9：连点保护
     let images = [];
     let videos = [];
     let videoCovers = {};
@@ -11189,13 +11584,13 @@ return `
     if (!content && !images.length && !videos.length) { toast('写点什么，或加张图片 / 一段视频吧', 'err'); return; }
     try {
       if (contribId) {
-        await api(`/api/contribs/${contribId}`, { method: 'PATCH', body: { content, images, videos, videoCovers } });
+        await api(`/api/contribs/${contribId}`, { method: 'PATCH', body: { content, images, videos, videoCovers }, idem: 'contrib-save' });
         closeModal();
         await refreshPosts();
         toast('已保存修改', 'ok');
         return;
       }
-      await api(`/api/posts/${postId}/contrib`, { method: 'POST', body: { content, images, videos, videoCovers } });
+      await api(`/api/posts/${postId}/contrib`, { method: 'POST', body: { content, images, videos, videoCovers }, idem: 'contrib-save' });
       closeModal();
       await refreshPosts();
       toast('已添加，家人都能看到你的补充', 'ok');
@@ -11483,6 +11878,7 @@ return `
 
   async function saveRecord(id) {
     const layer = $('#modal-layer');
+    if (isSubmitting('record-save')) return;       // v5.0.9：连点保护
     let images = [];
     let attachments = [];
     try { images = JSON.parse(layer.dataset.images || '[]'); } catch { /* 忽略 */ }
@@ -11504,8 +11900,8 @@ return `
     if (!body.title) { toast('请填写标题', 'err'); return; }
     if (!body.category) { toast('请填写或选择一个分类', 'err'); return; }
     try {
-      if (id) await api('/api/records/' + id, { method: 'PATCH', body });
-      else await api('/api/records', { method: 'POST', body });
+      if (id) await api('/api/records/' + id, { method: 'PATCH', body, idem: 'record-save' });
+      else await api('/api/records', { method: 'POST', body, idem: 'record-save' });
       /* v4.3.3 需求 6：保存成功 = 草稿用完了，删掉本地的，
          否则下次新建会把刚存下的这条又「恢复」成草稿。
          v4.28.15：编辑态清的是这一条自己的键（fh-record-draft-edit-<id>）。
@@ -11669,8 +12065,14 @@ return `
     try {
       const out = await api('/api/settings', { method: 'POST', body });
       state.settings = out.settings;
+      freshAt.settings = Date.now();
       closeModal();
       render();
+      /* v5.1.1：折叠标题上的摘要（「全家默认 · 当天 08:00」）取自 /api/prefs 的
+         global 部分，不是刚回来的 settings。此前靠 12 秒轮询顺手拉一次，
+         现在「我的」页的 prefs 是 60 秒才拉，保存完必须自己补一次，
+         否则摘要要等一分钟才变 —— 看起来就像没保存成功。 */
+      refreshPrefs().then(() => render()).catch(() => { /* 摘要没更新不影响保存结果 */ });
       toast('已保存，全家生效', 'ok');
     } catch (err) { toast(err.message, 'err'); }
   }

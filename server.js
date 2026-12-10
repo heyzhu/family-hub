@@ -11,6 +11,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');   // v5.0.9：静态资源 gzip（Node 内置，零依赖）
 
 // Node 22 会把内置 SQLite 标记为实验特性并打印警告，这里静音掉，保持启动日志干净
 const originalEmitWarning = process.emitWarning;
@@ -24,6 +25,7 @@ const config = require('./src/config');
 const { db } = require('./src/db');
 const auth = require('./src/auth');
 const api = require('./src/api');
+const idempotency = require('./src/idempotency');   // v5.0.9：弱网 / 卡顿时不重复创建内容
 const reminders = require('./src/reminders');
 const notify = require('./src/notify');
 const bills = require('./src/bills');   // v2.0.0 家庭记账（日报/月报定时推送）
@@ -243,6 +245,26 @@ function sendFileRange(req, res, filePath, headers) {
   const ifRange = req && req.headers ? String(req.headers['if-range'] || '') : '';
   const rangeOk = !!raw && (!ifRange || ifRange === etag || ifRange === stat.mtime.toUTCString());
 
+  /* ★ v5.0.9（P0，修 iOS 碎图）：条件请求 → 304。
+     原来这个函数把 ETag 写进响应头，却**从不读 If-None-Match** —— 浏览器带着
+     「我这份还是不是新的」来问，服务端一律回 200 + 整段字节。
+     桌面 Chrome 拿到整段照样能显示，所以一直没人发现；但 iOS Safari 的图片缓存
+     策略更激进：缓存条目失效后会带 If-None-Match 重新验证，**期望 304**，
+     收到 200 整段时在并发场景下会把这次响应当成不匹配而丢弃 → 表现为碎图图标，
+     而且是「有时」（缓存命中就正常，失效就坏）。
+     语义按 RFC 9110：If-None-Match 命中（弱比较，W/ 前缀忽略）→ 304 且不带 body；
+     `*` 匹配任何现有文件。带 Range 时不走这条（206 自己有语义）。 */
+  const inm = req && req.headers ? String(req.headers['if-none-match'] || '') : '';
+  if (inm && !raw) {
+    const norm = (s) => String(s).trim().replace(/^W\//, '');
+    const hit = inm.trim() === '*' || inm.split(',').some((x) => norm(x) === norm(etag));
+    if (hit) {
+      res.writeHead(304, { ...base, 'Content-Length': 0 });
+      res.end();
+      return;
+    }
+  }
+
   let start = 0;
   let end = total - 1;
   if (rangeOk) {
@@ -288,6 +310,45 @@ function sendFileRange(req, res, filePath, headers) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+/* ── v5.0.9（B 项）：静态资源 gzip ──────────────────────────────
+ *
+ * app.js(728KB) + styles.css(190KB) + tokens.css(13KB) 约 931KB，冷启动每次全量传。
+ * gzip 后约 210KB —— 首屏传输减 77%。
+ *
+ * ★ 三个必须守住的约束（任何一条错了都会引入比「慢」严重得多的问题）：
+ *   1. **只压文本**。图片/视频/zip 本来就压过，再 gzip 纯浪费 CPU 且可能让
+ *      客户端拿到的字节数对不上。判定按扩展名白名单，不看请求头。
+ *   2. **Range 请求绝不压缩**。206 的 Content-Range 说的是「原文件哪一段」，
+ *      压完字节全变了，客户端按偏移拼出来的就是坏数据（视频直接花屏）。
+ *   3. **ETag 必须带编码维度**。同一份文件有 gzip / identity 两种表示，
+ *      共用一个 ETag 会让「先拿到 gzip 版、再验 identity 版」的客户端拿到 304，
+ *      然后用解压后的字节去当原文件 —— 经典缓存投毒。
+ *      所以压缩版的 ETag 加 `-gzip` 后缀，两者互不命中。
+ *
+ * 压缩结果按「mtime + size」缓存：NAS 上 CPU 弱，每次请求现压 728KB 要几十毫秒，
+ * 缓存后只压一次。文件改了 mtime 变，自然失效。
+ */
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg', '.txt', '.md', '.csv', '.xml']);
+const gzipCache = new Map();
+
+/**
+ * ★ 缓存键必须含 base：HTML 在带网关前缀时会被 renderIndexHtml 改写成另一份内容
+ * （注入 fh-base + 把相对路径改成绝对），同一份 index.html 在不同前缀下字节不同。
+ * 若键里没有 base，「直连」与「/app/familyhub」会共用同一份压缩结果 ——
+ * 表现就是前缀串味：直连打开过之后，带前缀访问拿到的 HTML 里没有 fh-base，
+ * 资源全部 404。suffix 就是用来区分这一维的。
+ */
+function gzipOf(filePath, stat, raw, suffix = '') {
+  const key = `${filePath}|${stat.mtimeMs}|${stat.size}|${suffix}`;
+  const hit = gzipCache.get(key);
+  if (hit) return hit;
+  const gz = zlib.gzipSync(raw, { level: 6 });
+  /* 只留当前这一份：静态资源数量有限，但改版后会残留旧条目。 */
+  if (gzipCache.size > 64) gzipCache.clear();
+  gzipCache.set(key, gz);
+  return gz;
+}
+
 function sendFile(req, res, filePath, { download, base } = {}) {
   const ext = path.extname(filePath).toLowerCase();
   /* v4.27.0：.webmanifest 也要 no-cache。它是「安装清单」——浏览器在**安装那一刻**
@@ -301,6 +362,38 @@ function sendFile(req, res, filePath, { download, base } = {}) {
     'Cache-Control': revalidate ? 'no-cache' : 'public, max-age=600',
   };
   if (download) headers['Content-Disposition'] = `attachment; filename="${download}"`;
+
+  /* v5.0.9（B）：能压就压。条件是「文本类型 + 客户端支持 gzip + 没带 Range +
+     不是下载（下载要给原始字节，压缩后 Content-Length 与文件名语义对不上）」。 */
+  const acceptEnc = req && req.headers ? String(req.headers['accept-encoding'] || '') : '';
+  const wantsGzip = /\bgzip\b/i.test(acceptEnc) && !req.headers.range && !download
+    && COMPRESSIBLE.has(ext) && req.method !== 'HEAD';
+  if (wantsGzip) {
+    const stat = fs.statSync(filePath);
+    /* 小文件不压：省下的几十字节抵不过多一次解包与缓存条目。 */
+    if (stat.size >= 1024) {
+      const body = ext === '.html' && base
+        ? Buffer.from(renderIndexHtml(filePath, base), 'utf8')
+        : fs.readFileSync(filePath);
+      const gz = gzipOf(filePath, stat, body, ext === '.html' && base ? base : '');
+      const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}-gzip"`;
+      const inm = String(req.headers['if-none-match'] || '');
+      if (inm && inm.split(',').some((x) => x.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { ...headers, ETag: etag, Vary: 'Accept-Encoding', 'Content-Length': 0 });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...headers,
+        'Content-Encoding': 'gzip',
+        Vary: 'Accept-Encoding',
+        ETag: etag,
+        'Content-Length': gz.length,
+      });
+      res.end(gz);
+      return;
+    }
+  }
 
   // HTML 且配了前缀 → 走内存改写（改动后长度会变，Content-Length 必须按实际算）
   if (ext === '.html' && base) {
@@ -382,6 +475,21 @@ function readBody(req) {
 /* ★ v4.26.0：忘记密码的两个接口必须在公开名单里 —— 它们的前提就是「登录不进去」。
    漏了这里会出现最荒诞的故障：用户点「忘记密码」，接口回「需要登录」。 */
 const PUBLIC_API = new Set(['/api/config', '/api/register', '/api/login', '/api/forgot-password', '/api/reset-password']);
+
+/* ── v5.0.9：创建型接口的幂等白名单 ───────────────────────────
+   ★ 只收「点一次就多出一条内容」的接口。改 / 删 / 查一律不进：
+     · PATCH / DELETE 天然幂等（改两次结果一样）；
+     · 登录、注册、改设置这类要么本来就幂等、要么必须每次都真的执行。
+   ★ 上传三条通道也收进来：卡顿时同一张图被传两遍会白占两份磁盘，
+     而文件名由服务端生成、内容一模一样，回放同一个地址没有任何副作用。 */
+const IDEMPOTENT_PATHS = new Set([
+  '/api/todos', '/api/posts', '/api/comments', '/api/records',
+  '/api/bills', '/api/bills/chat',
+  '/api/upload', '/api/upload-file', '/api/upload-video',
+]);
+function isIdempotentPath(pathname) {
+  return IDEMPOTENT_PATHS.has(pathname) || /^\/api\/posts\/\d+\/contrib$/.test(pathname);
+}
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   const text = JSON.stringify(payload);
@@ -610,12 +718,21 @@ async function handleRequest(req, res) {
   }
 
   let result;
+  const callApi = () => api.handle({
+    method, pathname, query: searchParams, body, me, token,
+    recordsKey: String(req.headers['x-records-key'] || '').slice(0, 64),
+    ip: clientIp(req),
+  });
   try {
-    result = await api.handle({
-      method, pathname, query: searchParams, body, me, token,
-      recordsKey: String(req.headers['x-records-key'] || '').slice(0, 64),
-      ip: clientIp(req),
-    });
+    /* ★ v5.0.9（第 4 项）：带幂等键的创建请求走去重通道。
+       键的作用域是「用户 id + 路径 + 键」—— 同一个键换个人用不会互相命中，
+       同一个键打不同接口也不会互相命中。 */
+    const idemKey = idempotency.normalizeKey(req.headers['x-idempotency-key']);
+    if (method === 'POST' && me && idemKey && isIdempotentPath(pathname)) {
+      result = await idempotency.run(`${me.id}|${pathname}|${idemKey}`, callApi);
+    } else {
+      result = await callApi();
+    }
   } catch (err) {
     const status = err && err.status ? err.status : 500;
     /* 已知的「业务性 5xx」（带 code，例如 503 MAIL_NOT_READY）只记一行，
@@ -680,7 +797,18 @@ async function handleRequest(req, res) {
       ...SECURITY_HEADERS,
       ...headers,
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'private, max-age=86400',
+      /* v5.0.9（D 项）：媒体缓存策略与鉴权语义对齐。
+         先前核查结论：/api/media **已受会话保护**（PUBLIC_API 白名单只有
+         config/register/login/forgot-password/reset-password 五个），所以
+         `private` 是对的 —— 私有缓存不该被中间代理存下来给别的用户。
+         真正缺的是两样：
+         · `Vary: Cookie` —— 同一个 URL 在不同登录态下语义不同（未登录是 401，
+           登录后才是图）。不带 Vary 时，共用代理（frp / 网关 / 公司网络）可能
+           把 A 的图回给 B，或把 401 缓存住导致「明明登录了还是碎图」。
+         · 不可变：文件名由服务端生成（时间戳+随机字节），内容永不改写，
+           所以可以 `immutable` —— 配合 A 项的 304，图片二次访问零请求。 */
+      'Cache-Control': 'private, max-age=604800, immutable',
+      Vary: 'Cookie',
     };
     // 附件走下载（带上原始文件名）；图片走内联预览。
     // 附件一律 attachment，避免浏览器把它当页面渲染 —— 这是防存储型 XSS 的关键一步。
