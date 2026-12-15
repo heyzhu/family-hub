@@ -19,9 +19,10 @@
 (function () {
   'use strict';
 
-  var THEMES = ['forest', 'paper', 'ocean', 'night'];
+  var THEMES = ['qinghe', 'paper', 'ocean', 'night'];
+  var ALIAS = { forest: 'qinghe' };
   // 与 styles.css 里各主题的 --paper 保持一致：手机地址栏跟着底色走，才不会「奶油页面 + 白地址栏」
-  var BAR = { forest: '#f3f5f3', paper: '#f5f3f1', ocean: '#f4f6f9', night: '#000000' };
+  var BAR = { qinghe: '#faf5f3', paper: '#faf5f5', ocean: '#f4f6fb', night: '#150e0c' };
 
   var picked = null;
   try {
@@ -32,6 +33,7 @@
   }
 
   // 脏值（旧版本残留、手工改过）一律不认，交给默认主题兜底
+  if (picked && ALIAS[picked]) picked = ALIAS[picked];
   if (THEMES.indexOf(picked) < 0) return;
 
   document.documentElement.setAttribute('data-theme', picked);

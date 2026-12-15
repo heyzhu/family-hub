@@ -1,6 +1,6 @@
 # 我们一家 · 家庭共享生活管家
 
-> 装在自己家里的一体化生活协作工具：**待办、动态、记录本、记账**，全家一个空间，数据全在自己手里。
+> 装在自己家里的一体化生活协作工具：**日历、待办、动态、记录本、记账**，全家一个空间，数据全在自己手里。
 
 <p align="center">
   <img src="docs/screenshots/01-登录.png" width="300" alt="登录页" />
@@ -12,15 +12,15 @@
 
 ## 这是什么
 
-给 2–6 人的小家庭用的自托管应用。把每天最容易忘的四件事收在一处：
+给 2–6 人的小家庭用的自托管应用。把每天最容易忘的几件事收在一处：
 
-| 要做什么 | 发生了什么 | 要记住什么 | 花了多少钱 |
-| --- | --- | --- | --- |
-| 万年历待办，到点提醒 | 图文动态，家人评论 | 重点记录本，可上锁 | 一句话记账 |
+| 什么时候 | 要做什么 | 发生了什么 | 要记住什么 | 花了多少钱 |
+| --- | --- | --- | --- | --- |
+| 聚合日历 | 万年历待办，到点提醒 | 图文动态，家人评论 | 重点记录本，可上锁 | 一句话记账 |
 
 - **数据自持**：一个 SQLite 文件 + 一个上传目录，不经过任何第三方服务器。
 - **零依赖**：Node ≥ 22.5 直跑，不需要 `npm install`；也可以 Docker 一条命令上线。
-- **多端自适应**：手机和桌面同一套界面，手机上可「添加到主屏幕」当 App 用。
+- **多端自适应**：手机和桌面同一套界面，手机上可「添加到主屏幕」当 App 用；全面屏手势返回、退出有确认。
 
 ---
 
@@ -60,44 +60,81 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ## 功能一览
 
+### 聚合日历（首页）
+
+待办、动态、记账三个日历合并成一个首页日历：月初一眼看到本月**待办 / 动态 / 支出总额**，日期格用圆点标出当天有事的日子；点任意一天，下方直接展开当天的待办、动态和账目，不用在几个页面之间来回切。
+
 ### 待办
 
-公历 + 农历 + 二十四节气 + 传统节日；周期提醒（每周 / 每月 / 每年，公历或农历）；参与人、提前提醒、催办；支持一句话快捷添加。
+公历 + 农历 + 二十四节气 + 传统节日；周期提醒（每周 / 每月 / 每年，公历或农历）；参与人、提前提醒、催办。一句话就能建：口语里的「今天 / 明天 / 每晚 / 每周五」会落成开始时间与提醒规则，没写时间的默认不重复。
 
 ### 动态
 
-朋友圈式时间流：文字 + 最多 9 图 / 3 段视频，家人可评论、可「一起写」共创；标签筛选、关键词搜索、按日历回看。视频用内置播放器，服务端支持 Range 分段，手机上边下边播。
+朋友圈式时间流，移动端**瀑布流**双列排布：文字 + 最多 9 图 / 3 段视频，家人可点赞、评论、可「一起写」共创；标签筛选、关键词搜索、按日历回看。视频用内置播放器，服务端支持 Range 分段，手机上边下边播。
 
 ### 记录本
 
-证件、账号、病史、支出约定这类要长期留着的资料：自定义分类、附件上传、勾选清单、归档不丢；支持访问密码整体上锁。
+证件、账号、病史、支出约定这类要长期留着的资料：自定义分类、附件上传、勾选清单、归档不丢；支持访问密码整体上锁。停在某个分类时点发帖，新建的内容直接归到这个分类。
 
 ### 记账
 
-聊天式一句话记账（本地解析、断网可用）；拍小票由视觉模型识别，**确认后**才入库；个人 / 全家 × 日 / 月统计、分类排行、预算预警；CSV 导出。
+简化成一张**本月支出卡**：本月笔数、支出总额、分类排行前五，个人 / 全家一键切换；下面是聊天式一句话记账（本地解析、断网可用），拍小票由视觉模型识别，**确认后**才入库；日 / 月统计、预算预警、CSV 导出。
+
+### 主题
+
+四套统一风格，一套设计语言：**赭石**（暖纸 · 深赭，默认）/ **勃艮第**（粉灰 · 酒红）/ **靛青**（冷白 · 靛蓝）/ **炭铜**（炭黑 · 铜，暗色）。
 
 ---
 
 ## 界面一览
 
-<p align="center"><sub>以下均为产品真实界面（本机 v5.0.1 实拍），手机端竖版 + 一张桌面端设置页。</sub></p>
+<p align="center"><sub>以下均为产品真实界面（v5.2.0 本机实拍），手机端 10 屏 + 桌面端 4 屏。</sub></p>
 
 <table>
   <tr>
-    <td width="33%" align="center"><img src="docs/screenshots/02-待办.png" width="240" alt="待办列表" /><br /><sub>待办：筛选、搜索、分页与参与人</sub></td>
-    <td width="33%" align="center"><img src="docs/screenshots/03-日历.png" width="240" alt="万年历" /><br /><sub>万年历：圆点标记当日事项</sub></td>
-    <td width="33%" align="center"><img src="docs/screenshots/04-动态.png" width="240" alt="家庭动态" /><br /><sub>动态：发帖、搜索、标签合一</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/02-首页日历.png" width="230" alt="聚合日历" /><br /><sub>首页：三历合一的聚合日历与当天事项</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/03-待办.png" width="230" alt="待办" /><br /><sub>待办：按时间分组、筛选与周期提醒</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/04-动态.png" width="230" alt="动态" /><br /><sub>动态：移动端瀑布流 + 标签筛选</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/05-记录本.png" width="240" alt="记录本" /><br /><sub>记录本：分类、锁、附件</sub></td>
-    <td align="center"><img src="docs/screenshots/06-记账.png" width="240" alt="记账" /><br /><sub>记账：一句话输入与快捷短语</sub></td>
-    <td align="center"><img src="docs/screenshots/07-记账统计.png" width="240" alt="记账统计" /><br /><sub>统计：日 / 月、个人 / 全家</sub></td>
+    <td align="center"><img src="docs/screenshots/05-动态详情.png" width="230" alt="动态详情" /><br /><sub>动态详情：正文、图片、点赞与评论</sub></td>
+    <td align="center"><img src="docs/screenshots/06-记录本.png" width="230" alt="记录本" /><br /><sub>记录本：分类、列表与新建</sub></td>
+    <td align="center"><img src="docs/screenshots/07-记录详情.png" width="230" alt="记录详情" /><br /><sub>记录详情：勾选清单、图片附件与置顶编辑</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/09-主题.png" width="240" alt="主题选择" /><br /><sub>主题：青野 / 米白 / 澄蓝 / 暖夜</sub></td>
-    <td colspan="2" align="center"><img src="docs/screenshots/08-家庭设置.png" width="460" alt="家庭设置" /><br /><sub>家庭设置（桌面端）：站点名称、注册开关、时区与上传上限</sub></td>
+    <td align="center"><img src="docs/screenshots/08-记账.png" width="230" alt="记账" /><br /><sub>记账：本月支出卡 + 一句话输入</sub></td>
+    <td align="center"><img src="docs/screenshots/09-记账明细.png" width="230" alt="记账明细" /><br /><sub>记账明细：按分类筛选与逐笔编辑</sub></td>
+    <td align="center"><img src="docs/screenshots/10-我的.png" width="230" alt="我的" /><br /><sub>我的：身份卡、主题切换与设置入口</sub></td>
   </tr>
 </table>
+
+<p align="center"><sub>桌面端（1920 × 1080 实拍）</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/screenshots/desktop/02-首页日历.png" alt="桌面端首页日历" /><br /><sub>聚合日历：月历 + 当天待办 / 动态 / 账目</sub></td>
+    <td width="50%" align="center"><img src="docs/screenshots/desktop/04-动态.png" alt="桌面端动态" /><br /><sub>动态：时间流、搜索与标签</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/desktop/08-记账.png" alt="桌面端记账" /><br /><sub>记账：本月支出卡与分类排行</sub></td>
+    <td align="center"><img src="docs/screenshots/desktop/10-我的.png" alt="桌面端我的" /><br /><sub>我的：家庭成员、查看入口与主题</sub></td>
+  </tr>
+</table>
+
+---
+
+## 更新记录
+
+### v5.2.0
+
+1. 三个日历合并为一个聚合日历，信息集中展示，界面更简洁
+2. 移动端动态列表改为瀑布流展示
+3. 记账模块简化显示，本月支出更直观
+4. 移动端支持全面屏手势返回，退出需确认，防误触
+5. 调整一句话待办逻辑
+6. 重做四套统一风格，界面优化(个人觉得)
+
+历史版本见 [Releases](https://github.com/heyzhu/family-hub/releases)。
 
 ---
 
@@ -158,4 +195,4 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ## 版本与许可
 
-当前版本 **5.1.1**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。
+当前版本 **5.2.0**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。

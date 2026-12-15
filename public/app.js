@@ -58,19 +58,26 @@
        只留服务端 → 每次打开都先按默认色画一帧，再跳成用户主题（肉眼可见的闪）。
        只留本地   → 换设备就丢了，与「跟着人走」的要求冲突。
        两份并存时**以服务端为准**：/api/me 回来后无条件按它校正一次。 */
-  const THEMES = ['forest', 'paper', 'ocean', 'night'];
-  const DEFAULT_THEME = 'paper';
+  const THEMES = ['qinghe', 'paper', 'ocean', 'night'];
+  const DEFAULT_THEME = 'qinghe';
   const THEME_KEY = 'fh_theme';
+  /* v6.6.0：四套色板换成用户从 10 套预览里选的第 1 / 3 / 6 / 10 套。
+     ★ 键名（qinghe / paper / ocean / night）不动：它同时存在 users.theme、
+       localStorage 与服务端白名单里，换键名只会带来迁移风险，用户看不到任何区别。
+       paper 这一项是 address-bar 用的 --paper 值，必须与 tokens.css 里那套的 --paper 一致。 */
   const THEME_META = {
-    forest: { name: '青野', desc: '草木青绿', paper: '#f3f5f3' },
-    paper: { name: '米白', desc: '暖橙米白', paper: '#f5f3f1' },
-    ocean: { name: '澄蓝', desc: '靛蓝海风', paper: '#f4f6f9' },
-    night: { name: '暖夜', desc: '纯黑夜读', paper: '#000000' },
+    qinghe: { name: '赭石', desc: '暖纸 · 深赭', paper: '#faf5f3' },
+    paper: { name: '勃艮第', desc: '粉灰 · 酒红', paper: '#faf5f5' },
+    ocean: { name: '靛青', desc: '冷白 · 靛蓝', paper: '#f4f6fb' },
+    night: { name: '炭铜', desc: '炭黑 · 铜', paper: '#150e0c' },
   };
+  /* v6.0.1：老版本存过 forest（青野），并到青禾 —— 旧值继续有效，落到同一套色板 */
+  const THEME_ALIAS = { forest: 'qinghe' };
 
   /** 脏值一律回落到默认主题：宁可显示默认色，也不要整页没有变量可用 */
   function normalizeTheme(v) {
-    const t = String(v == null ? '' : v).trim().toLowerCase();
+    let t = String(v == null ? '' : v).trim().toLowerCase();
+    if (THEME_ALIAS[t]) t = THEME_ALIAS[t];
     return THEMES.includes(t) ? t : DEFAULT_THEME;
   }
 
@@ -116,6 +123,17 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   const pad = (n) => String(n).padStart(2, '0');
   const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  /** 下一个 10 分整点的 HH:MM（v6.0.5）。
+   *  一句话待办的默认提醒时间用它：「现在 21 分 → 30 分」「34 分 → 40 分」。
+   *  ★ 整 10 分也往后推一档（20:20 → 20:30）—— 取当前时刻的话，
+   *    点保存的瞬间提醒就可能已经到点，看起来像「刚建好就过期了」。
+   *  59 分时 setMinutes(60) 自己会进位成下一小时 :00，不用单独判断。 */
+  function nextTenMinuteTime() {
+    const d = new Date();
+    d.setSeconds(0, 0);
+    d.setMinutes(d.getMinutes() + (10 - (d.getMinutes() % 10)));
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
   const todayKey = () => dateKey(new Date());
 
   /**
@@ -217,8 +235,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   }
 
   /* ── Toast ────────────────────────────────────────────── */
+  /** 成功类操作给一次极短触感（8ms）。
+   *  ★ 只在 toast("ok") 里调 —— 不是每次点击都震：那是噪音，也会让人以为是震动坏了。
+   *  iOS Safari 没有 navigator.vibrate，静默跳过；隐私模式里调用可能抛错，一并吞掉。 */
+  function haptic(ms) {
+    try { if (navigator.vibrate) navigator.vibrate(ms || 8); } catch { /* 忽略 */ }
+  }
 
   function toast(message, kind) {
+    if (kind === 'ok') haptic();
     const root = $('#toast-root');
     const el = document.createElement('div');
     el.className = 'toast' + (kind ? ' ' + kind : '');
@@ -515,9 +540,18 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     todos: [],
     posts: [],
     records: [],
-    tab: 'calendar',
+    tab: 'home',
     cursor: { y: new Date().getFullYear(), m: new Date().getMonth() },
     selected: todayKey(),
+    /* v6.0.1：首页日历。待办 / 动态本地已有全量数据，账目只有服务端按月聚合，
+       所以这一组是「当前月的账目聚合 + 选中日的账单明细」两个独立缓存位。
+       loaded 记的是哪一月 / 哪一天：翻月或换日时对不上就当作「还没拉回来」，
+       宁可先空着，也不能把上个月的金额画在这个月的格子里。 */
+    homeMonth: null,                // { month, days:[{date,expenseCents,count}], monthExpenseCents, monthCount }
+    homeMonthLoaded: '',
+    homeDayBills: null,             // 选中日的账单明细（null = 正在读）
+    homeDayLoaded: '',
+    homePostId: 0,                  // 当天聚合里点开的动态（0 = 还在聚合里）
     todoFilter: 'pending',          // 默认只看未完成，打开就是「还要做什么」
     todoQuery: '',
     todoPageSize: 5,                // v4.28.7：每页条数不再可调，固定 5 条
@@ -541,10 +575,6 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     /* v4.28.9 需求 6：动态搜索收进标签行的放大镜里，默认收起。同样必须进 DATA_SIG。 */
     postSearchOpen: false,
     postTag: '',
-    // v1.9.0：动态页双视图 —— feed（动态流，默认）/ calendar（按日历看，带当天条数）
-    postView: 'feed',
-    postCalCursor: { y: new Date().getFullYear(), m: new Date().getMonth() },
-    postCalDay: '',                 // 动态日历里选中的那一天（空 = 用今天）
     /* v4.23.0 需求 3：帖子右下角「⋯」菜单的展开状态（存的是帖子 id，0 = 都收起）。
        为什么不用 DOM 上的 toggle：整页重绘（轮询同步）会把菜单冲掉，
        状态放 state 里才能「重绘后仍然开着」。 */
@@ -552,6 +582,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     /* 每条帖子哪些块被手动展开了：{ [postId]: { comments: true } }。
        点赞行不需要记 —— 它只看「我赞过没有 / 有没有人赞」。 */
     postOpen: {},
+    /* v6.0.1：正在看哪条动态的详情（0 = 列表）。必须进 DATA_SIG.moments，
+       否则「点开卡片」那次 render 会因为数据没变被早退，页面纹丝不动。 */
+    postViewId: 0,
+    /* v6.0.1：进详情前列表的滚动位置，返回时原地还原 */
+    feedScroll: 0,
     /* v2.0.0 需求 4：发帖 / 视图切换 / 搜索 合并成一块工具条，「发帖」默认收起。
        ★ 草稿必须落在 state 里：收起后 textarea 不在 DOM 上，
          只靠 data-preserve 会直接丢掉用户敲了一半的字。 */
@@ -567,8 +602,12 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     draftState: { pending: false, at: '' },
     /* v4.13.0（问题 4）：发帖表情面板是否展开。它是界面状态 → 必须进 DATA_SIG.moments */
     composeEmoji: false,
+    /* v6.5.0：编辑动态的表情面板（与发布页同一套，各记各的开合） */
+    postEditEmoji: false,
     // v1.9.0：版块红点。latest = 各版块「别人」的最新更新时间，seen = 我上次查看的时间
     seen: { latest: {}, seen: {} },
+    /* v6.0.1：记录本详情前的列表滚动位置（返回时还原） */
+    recScroll: 0,
     // 月份切换的入场动画方向（'left' / 'right'），由滑动手势设置、render() 消费一次后清空
     calAnim: '',
     // v5.0.8：页签 / 子视图左右滑动的入场方向，同样由 render() 消费一次后清空
@@ -612,19 +651,17 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     billStatTo: '',                 // v4.0.0 统计：日期范围筛选终点
     billQuick: [],                  // v4.0.0 我的快捷短语（需求 2，按人存服务端）
     billAiLogs: null,               // v4.0.0 管理端拉回来的 AI 调用日志（null = 没拉过）
-    billView: 'chat',               // chat | list | stats | settings
-    /* v4.12.0 需求 3：日历并入「统计」，统计下再分「筛选查看 / 日历查看」两个子视图。
-       与待办页的「待办列表 / 日历」同一种交互（seg-mini 分段，零重绘）。 */
-    billStatsView: 'calendar',      // filter | calendar（v4.15.0 需求 5：默认日历查看）
-    /* v4.22.0 需求 3：明细 / 统计的「已加载」标记。
-       切标签时若数据已在内存里，直接渲染、不再发请求 —— 这是「切换顺畅」的关键；
-       数据被写操作刷新过时，对应标记由 refresh* 重新置位。 */
+    /* v6.0.2：记账只留「说一句」一屏 —— 明细与统计两个页签下线，
+       明细改成点本月支出金额升起的抽屉。抽屉的开合是界面状态，
+       必须进 DATA_SIG，否则「点金额」那次 render 会被指纹早退掉，抽屉永远不出现。 */
+    billSheetOpen: false,
+    /* v6.0.2：本月明细是否已拉过 —— 第一次升起抽屉时才请求，不在进页面时就白等一次。 */
     billListLoaded: false,
-    billStatsLoaded: false,
-    billCalLoaded: '',
     /* v4.12.0 需求 2：分类与预算只显示「已设预算」的分类，
        其余统一收在一个下拉框里，选了再加预算行。 */
     billBudgetPick: '',
+    /* v6.4.0：分类规则默认是标签墙，切到「批量编辑」才是原来的 textarea */
+    catRulesBatch: false,
     billSending: false,
     // v4.3.1 需求 4：识别截图进行中（挡住重复提交：连点会各发一次请求 = 双倍耗时与费用）
     billOcrBusy: false,
@@ -638,17 +675,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
          bill    = 刚记上的那笔（提供「撤销这一笔」的 id）
          similar = 服务端认为高度相似的那条旧账（提供「和哪天哪笔像」的说明） */
     billDupTips: [],
-    /* v4.9.0 需求 3：日历页签的「待办列表 / 日历」双视图（交互同动态模块的 动态流/按日历看）。
-       两种视图的卡片**都保留在 DOM 里**，靠容器类 + CSS 控制显隐 —— 切换零重绘、
-       输入态与滚动位置天然保留（本项目最小重绘架构下最稳的做法）。 */
-    todoView: 'list',               // list | calendar
     /* v4.9.0 需求 1：微信记账草稿箱（服务端）。微信端「存草稿」落库，网页端改好再提交。 */
     billServerDrafts: [],
-    /* v4.9.0 需求 2：记账日历视图。光标懒初始化（第一次进日历视图才取当月）。 */
-    billCalCursor: null,            // {y, m}
-    billCalData: null,              // { month, days:[{date,expenseCents,count}], monthExpenseCents, monthCount }
-    billCalDay: '',                 // 日历里点开的那天（空 = 没展开当日面板）
-    billCalDayBills: null,          // 那天的账单明细（点开才拉）
     settings: null,                 // 管理员可改的系统设置（家庭名/注册开关/免登录时长）
     sync: 'idle',       // idle | busy | offline
     lastSyncAt: 0,
@@ -657,7 +685,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   /** 页签 → 内容容器 */
   const VIEW_OF = {
-    calendar: 'view-calendar', moments: 'view-moments', records: 'view-records',
+    home: 'view-home', calendar: 'view-calendar', moments: 'view-moments', records: 'view-records',
     me: 'view-me', bills: 'view-bills',
   };
 
@@ -1004,17 +1032,25 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   /* 每个页签「屏幕上这份内容」对应的数据指纹。渲染完记下来，下一次同步时先比一遍：
      一模一样就一个字节都不动 —— 这是「同步不打断用户」最省事也最有效的一层。 */
   const DATA_SIG = {
-    calendar: () => JSON.stringify([state.todos, state.selected, state.todoFilter, state.todoQuery,
-      state.todoShown, state.cursor, state.repeatOpen,
+    /* v6.0.1：首页日历 —— 三类数据 + 月光标 + 选中日 + 当天的账。
+       任何一样变了屏幕内容就变了，必须进指纹；否则翻月 / 点日期那次 render 会被早退，
+       表现是「点了日期，下面的聚合纹丝不动」—— 与 v4.28.7 放大镜是同一个坑。 */
+    home: () => JSON.stringify([state.todos, state.posts, state.cursor, state.selected,
+      state.homeMonth, state.homeMonthLoaded, state.homeDayBills, state.homeDayLoaded,
+      state.homePostId,
+      /* v6.0.3：首页里点开的那条动态同样带「⋯菜单 / 评论区展开」这两块界面状态。
+         不进指纹的话点 ⋯ 那次 render 会因为数据没变被早退 —— 表现就是「日历里点开动态，
+         右下角三个点的菜单点了没反应」，评论展开也一样（同 v4.23.0 在动态页踩过的坑）。 */
+      state.postMenu, state.postOpen]),
+    calendar: () => JSON.stringify([state.todos, state.todoFilter, state.todoQuery,
+      state.todoShown, state.repeatOpen,
       /* v4.20.0（审查 W-9）：截断提示条是否出现也是屏幕内容，不进指纹那次 render 会早退 */
       state.todoTotal, state.todoTruncated,
-      /* v4.9.0 需求 3：列表 / 日历双视图切换也是界面状态，变了要重绘 */
-      state.todoView,
       /* v4.28.7：搜索框展开/收起也是屏幕内容 —— 不进指纹那次 render 会被早退掉，
          点放大镜就完全没反应（这正是本轮 e2e 抓到的问题）。 */
       state.todoSearchOpen]),
-    moments: () => JSON.stringify([state.posts, state.postQuery, state.postTag, state.postView,
-      state.postCalCursor, state.postCalDay, state.compose, state.composeOpen,
+    moments: () => JSON.stringify([state.posts, state.postQuery, state.postTag,
+      state.compose, state.composeOpen,
       /* v4.28.9 需求 6：搜索框展开 / 收起同样是屏幕内容 */
       state.postSearchOpen,
       /* v4.3.3 需求 6：草稿恢复提示条的出现/消失同样是界面状态 */
@@ -1023,7 +1059,9 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       state.composeEmoji,
       /* v4.23.0 需求 3：三点菜单 / 评论展开同样是界面状态，
          不进指纹的话「点⋯」那次 render 会因为数据没变被早退 */
-      state.postMenu, state.postOpen]),
+      state.postMenu, state.postOpen,
+      /* v6.0.1：进 / 出动态详情页也是界面状态（列表 ↔ 详情是两套 DOM） */
+      state.postViewId]),
     records: () => JSON.stringify([state.records, state.recQuery, state.recCategory,
       /* v4.28.9 需求 8：记录本搜索框的展开 / 收起 */
       state.recSearchOpen,
@@ -1035,7 +1073,9 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       /* v5.1.1：解锁凭证（sessionStorage）同样决定锁屏显隐。
          不放进指纹的话，解锁后 refreshRecords 拉回的还是空数组 → 指纹没变 → render 早退，
          锁屏就一直挂在那里（e2e「解锁后记录本渲染」超时）。 */
-      recordsKey() ? 1 : 0]),
+      recordsKey() ? 1 : 0,
+      /* v6.0.1：列表 ↔ 详情页切换（recViewId 是模块级变量，见 openRecordView） */
+      recViewId]),
     /* v4.11.0：state.theme 必须进指纹 —— 换主题是「界面状态」变化，
        不进的话那次 render 会因为「数据没变」被早退，卡片上的选中态不会动。 */
     me: () => JSON.stringify([state.me, state.theme, state.members, state.settings, state.prefs, state.wecom,
@@ -1044,13 +1084,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       /* v4.12.0：「我的」拆成 7 个可折叠分区，哪几块展开着同样是界面状态 ——
          不进指纹的话，点「展开」那次 render 会被早退（和 v4.11.0 换主题是同一个坑）。 */
       state.meOpen, state.prefsGlobal,
+      /* v6.0.4：「我的」只有一套排布（分组折叠），不再有方案切换状态。 */
       /* ★ v4.15.0 需求 2/3：AI 参数、分类预算、记账推送状态都搬进了「我的」，
          它们的数据来自 billMeta —— 不进指纹的话「我的」页会一直显示旧的预算/报表状态。 */
       state.billMeta, state.billBudgetPick, state.billAiParamsOpen, state.billAiLogs,
       /* v4.16.0 需求 4：推送渠道设置里两套配置的折叠状态（点标题收起 / 展开） */
-      state.pushOpen]),
+      state.pushOpen, state.catRulesBatch]),
     bills: () => JSON.stringify([state.bills, state.billChat, state.billStats, state.billMeta,
-      state.billScope, state.billQuery, state.billView, state.billExport,
+      state.billScope, state.billQuery, state.billSheetOpen, state.billExport,
       /* v4.28.10 需求 6：明细页放大镜的开合（漏了这一步就是「点放大镜没反应」） */
       state.billSearchOpen,
       /* v4.0.0：快捷短语与统计范围也是「屏幕内容」，变了要重绘 */
@@ -1060,8 +1101,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       /* v4.3.2 需求 1：疑似重复入账的提示条 —— 同样是界面状态，
          不进指纹的话「刚记的这笔弹出提示」那次 render 会被早退掉。 */
       state.billDupTips,
-      /* v4.9.0：微信草稿箱 / 记账日历（月聚合数据 + 点开的那天及其明细）都直接决定屏幕内容 */
-      state.billServerDrafts, state.billCalData, state.billCalDay, state.billCalDayBills,
+      /* v4.9.0：微信草稿箱直接决定屏幕内容 */
+      state.billServerDrafts,
       /* ★ v2.0.2：billSending 必须进指纹 —— 否则发送结束时那次 render 会因为
          「数据没变」而早退，「发送中…」的禁用按钮就永远回不到「发送」（需求③的完整根因：
          reloadBillAll 的那次 render 在 billSending=true 时记下了指纹，finally 里的
@@ -1072,9 +1113,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       state.billOcrBusy,
       /* v4.3.1 需求 6：识别参数区的展开/收拢（同「周期提醒」的折叠态） */
       state.billAiParamsOpen,
-      /* v4.12.0：统计下的「筛选 / 日历」子视图、预算下拉的选择
-         （v4.15.0 起设置三块折叠搬到「我的」的 meOpen，billSetOpen 已删除） */
-      state.billStatsView, state.billBudgetPick]),
+      /* v4.12.0：预算下拉的选择（v4.15.0 起设置三块折叠搬到「我的」的 meOpen） */
+      state.billBudgetPick]),
   };
 
   /* ═══ 多行输入框自适应高度（v4.13.0 问题 4）═══════════════════════
@@ -1182,6 +1222,9 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   function render() {
     if (!state.me) return;
     paintRailFoot();
+    /* v6.5.0：顶栏那一行的筛选控件必须跟着页签走，且**不受下面 DATA_SIG 早退影响**
+       —— 它的内容由 state.tab 决定，切页签时往往数据没变，但这一行必须换。 */
+    paintTopbarFilters();
     const map = VIEW_OF;
     const el = $('#' + map[state.tab]);
     if (!el) return;
@@ -1189,6 +1232,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     // 页签显隐与底栏高亮：即使内容没变也必须做（切页签本来就是「只换显隐」）
     $$('#main .view').forEach((v) => v.classList.toggle('hidden', v !== el));
     $$('#tabbar button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.tab));
+    /* v6.5.0：把玻璃胶囊挪到当前页签上（首次不播动画，见 moveTabInk 里的 placed 判断） */
+    moveTabInk(true);
     /* v4.28.8：把当前页签写到 body 上 —— 待办页在桌面宽屏要「撑满整行」，
        其他页保持阅读宽度。用属性而不是 :has()，老浏览器也不会失效。 */
     document.body.dataset.tab = state.tab;
@@ -1199,6 +1244,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     // v5.0.8：页签 / 子视图的滑动动画同理，只播一次
     const swipeAnim = state.swipeAnim;
     state.swipeAnim = '';
+    /* v6.0.2：这两块在「数据没变」的早退分支里也必须刷新 ——
+       切页签时页签内容往往没变，但 ＋ 的动作用与前一个页签不同，
+       顶部那颗放大镜也要按当前页换标题。放在早退之前，一次就够。 */
+    paintFab(!!swipeAnim);
     if (el.classList) {
       el.classList.remove('swipe-left', 'swipe-right');
       /* 同一个元素上「先删类再同名加回」浏览器不会重启动画 —— 读一次布局强制回流。
@@ -1226,14 +1275,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
     // 内容变化时才重绘：能最小重绘就最小重绘，不行再整片替换
     try {
-      if (state.tab === 'calendar') {
-        /* v4.9.0 需求 3：列表 / 日历双视图。两种视图的卡片都在 DOM 里，
-           容器类（#view-calendar.todo-mode-*）决定哪边显示 —— 切换不销毁节点，
-           输入框内容、滚动位置、「加载更多」的分页进度天然都保留。 */
-        el.classList.toggle('todo-mode-list', state.todoView !== 'calendar');
-        el.classList.toggle('todo-mode-calendar', state.todoView === 'calendar');
-        patchHtml(el, todoToolsHtml() + todoListHtml() + calendarHtml() + dayPanelHtml() + repeatListHtml());
-      }
+      if (state.tab === 'home') patchHtml(el, homeHtml());
+      if (state.tab === 'calendar') patchHtml(el, todoListHtml() + repeatListHtml());
       if (state.tab === 'moments') patchHtml(el, momentsHtml());
       if (state.tab === 'records') patchHtml(el, recordsHtml());
       if (state.tab === 'me') patchHtml(el, meHtml());
@@ -1256,6 +1299,150 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     paintDots();          // 底部红点（v1.9.0）
     mountArtPlayers();    // v4.26.0：给新渲染出来的视频挂 ArtPlayer（无视频时直接返回）
   }
+
+  /* ═══ v6.0.2：右下角悬浮 ＋ 与顶部菜单条 ═════════════════════
+     ★ 为什么 ＋ 要单独成层：页签切换时 .view 上播的是横向位移动画，
+       transform 会让其中的 position:fixed 子元素改以它为参照 —— 按钮会跟着整页滑走，
+       动画结束再弹回原位。挪到 #fab-layer 后位置恒定，跳动节奏由 .hop 决定。
+     ★ 为什么顶部只放搜索：各页原来的放大镜位置各不相同（分类行右端 / 工具条右端），
+       手指每次都要重新找。统一收到顶部最右侧后，「搜索」永远在同一个坐标上。 */
+
+  /** 当前页签该画哪一颗 ＋。首页与「我的」没有「新建」语义，详情页的主线是「读」，都不画。 */
+  function fabHtml() {
+    if (state.postViewId || recViewId != null) return '';
+    if (state.tab === 'calendar') {
+      return `<button type="button" class="fab" data-act="todo-new" title="添加待办" aria-label="添加待办">
+          <span class="fab-plus" aria-hidden="true">＋</span>
+        </button>`;
+    }
+    if (state.tab === 'moments') {
+      /* 草稿条数角标不能丢：它挂在这个入口上，是「你有一半没写完的东西」的唯一提示 */
+      const draftCount = state.compose.images.length + state.compose.videos.length
+        + (String(state.compose.text || '').trim() ? 1 : 0) + (String(state.compose.tags || '').trim() ? 1 : 0);
+      return `<button type="button" class="fab" data-act="post-compose" title="发布动态" aria-label="发布动态">
+          <span class="fab-plus" aria-hidden="true">＋</span>
+          ${draftCount ? `<span class="fab-badge">${draftCount}</span>` : ''}
+        </button>`;
+    }
+    if (state.tab === 'records') {
+      return `<button type="button" class="fab" data-act="rec-new" title="添加记录" aria-label="添加记录">
+          <span class="fab-plus" aria-hidden="true">＋</span>
+        </button>`;
+    }
+    return '';
+  }
+
+  /** 把 ＋ 画进 #fab-layer（内容没变就不动 DOM），hop=true 时让它跳一下。
+   *  跳一次而不是常驻浮动：常驻会一直吸走注意力，只在「换了一屏」这个时刻抖一下才像反馈。 */
+  function paintFab(hop) {
+    const host = $('#fab-layer');
+    if (!host) return;
+    const want = fabHtml();
+    if (host.dataset.sig !== want) {
+      host.innerHTML = want;
+      host.dataset.sig = want;
+    }
+    const btn = host.querySelector('.fab');
+    if (!btn || !hop) return;
+    /* 先摘类再同名加回，浏览器不会重启动画 —— 读一次布局强制回流（只在真要播时付这个代价） */
+    btn.classList.remove('hop');
+    void btn.offsetWidth;
+    btn.classList.add('hop');
+  }
+
+  /* ═══ v6.5.0：导航当前项的「玻璃胶囊」 ═══════════════════════════
+     用户要的是「切换时胶囊滑过去、移动中沿方向拉长、到位弹性回弹、边缘一圈细高光」。
+     做法：整条导航里只放一个绝对定位的 .tab-ink（见 index.html），位移用 transform、
+     拉伸用内层 i 的 scale —— 两者各走一条 transition：
+       · 位移：0.44s 的减速曲线，快出慢入，像被推过去而不是匀速平移；
+       · 拉伸：移动期间沿移动轴放大到 1.16，落地后靠 0.5s 的弹性曲线回到 1（会过冲一次）。
+     ★ 位移和拉伸必须分两层：写在同一个 transform 上，回弹会把位置一起弹偏。
+     ★ 尺寸用 width/height 而不是 scale：玻璃胶囊的圆角与描边要按真实尺寸画，
+       scale 会把 1px 描边一起拉粗。 */
+  let tabInkTimer = null;
+  function moveTabInk(animate) {
+    const ink = $('#tab-ink');
+    const bar = $('#tabbar');
+    if (!ink || !bar) return;
+    const btn = bar.querySelector('button.on');
+    if (!btn || !btn.offsetWidth) { ink.style.opacity = '0'; return; }
+    const x = btn.offsetLeft;
+    const y = btn.offsetTop;
+    const w = btn.offsetWidth;
+    const h = btn.offsetHeight;
+    const placed = ink.dataset.placed === '1';
+    const px = Number(ink.dataset.x || 0);
+    const py = Number(ink.dataset.y || 0);
+    ink.style.opacity = '1';
+    ink.style.width = w + 'px';
+    ink.style.height = h + 'px';
+    ink.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    ink.dataset.x = String(x);
+    ink.dataset.y = String(y);
+    ink.dataset.placed = '1';
+    const dx = x - px;
+    const dy = y - py;
+    if (!animate || !placed) { ink.classList.remove('moving', 'v', 'h'); return; }
+    /* ★ 位置没变就**别动**正在播的拉伸：切页签会连着 render 两次（一次换页签、
+       一次数据回来），第二次把 moving 摘掉的话，拉伸刚起头就被收回去，等于没动画。 */
+    if (!dx && !dy) return;
+    /* 方向没变就别重新加类 —— remove + add 会把正在播的拉伸从头再来一遍，
+       屏幕上看到的是「拉一下、缩回、再拉一下」。 */
+    const want = Math.abs(dy) >= Math.abs(dx) ? 'v' : 'h';
+    const cur = ink.classList.contains('moving') ? (ink.classList.contains('v') ? 'v' : 'h') : '';
+    if (cur !== want) {
+      ink.classList.remove('v', 'h');
+      ink.classList.add('moving', want);
+    }
+    clearTimeout(tabInkTimer);
+    tabInkTimer = setTimeout(() => ink.classList.remove('moving', 'v', 'h'), 520);
+  }
+
+  /* v6.0.3：桌面判定（≥768px 与 CSS 的断点同一口径）。
+     动态 / 记录本 / 记账明细的形态都要按它分叉，只认这一个函数，别各处写 matchMedia。 */
+  function isDesk() {
+    /* jsdom 没有 matchMedia —— 测试环境按移动端口径（与「手机优先」一致）。
+       浏览器里永远走 matchMedia，断点 768px 与 CSS 完全同口径。 */
+    if (typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(min-width: 768px)').matches;
+  }
+
+  /* v6.5.0：PC 判定（≥1024）—— 这是「侧栏形态」的断点，与 isDesk（≥768）分开。
+     三页的筛选行要在 PC 端并进顶栏那一行，只有 ≥1024 才是真正的「PC 版式」；
+     768~1023 是平板，顶栏还在但侧栏不在，筛选行留在页面里更清楚。 */
+  function isWide() {
+    if (typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(min-width: 1024px)').matches;
+  }
+
+  /* v6.0.5：收起搜索框的唯一实现。
+     ★ 「点一下放大镜收起」和「点别处收起」必须走同一段逻辑 ——
+       否则两条路会分叉成「一边清空了关键词、一边留着」，
+       表现就是「搜索框没了，列表还在按上一个词过滤」。 */
+  function collapseAppSearch() {
+    const cfg = APP_SEARCH[state.tab];
+    if (!cfg) return;
+    if (!state[cfg.flag] && !String(state[cfg.query] || '').trim()) return;
+    state[cfg.flag] = false;
+    if (cfg.query) state[cfg.query] = '';
+    clearSearchInput(cfg.input);
+    /* 待办那两个联动状态跟关键词绑定 —— 关键词没了它们必须一起归零，
+       否则会出现「搜索框收起了、列表却仍停在放大后的条数 / 周期分区还展开着」。 */
+    if (state.tab === 'calendar') {
+      state.todoShown = state.todoPageSize;
+      state.repeatOpen = false;
+    }
+    render();
+  }
+
+  /* 顶部菜单条那颗放大镜「搜的是哪一页」—— 首页与「我的」没有列表可搜，按钮直接不出现。 */
+  const APP_SEARCH = {
+    calendar: { flag: 'todoSearchOpen', query: 'todoQuery', input: 'todo-search', label: '搜索待办' },
+    moments: { flag: 'postSearchOpen', query: 'postQuery', input: 'post-query', label: '搜索动态' },
+    records: { flag: 'recSearchOpen', query: 'recQuery', input: 'rec-query', label: '搜索记录本' },
+    bills: { flag: 'billSearchOpen', query: 'billQuery', input: 'bill-query', label: '搜索账目' },
+  };
+
 
   /* ═══ 日历 ═══════════════════════════════════════════════ */
 
@@ -1320,8 +1507,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const mm = Number(m) || now.getMonth() + 1;
     const dd = Number(d) || now.getDate();
     openModal({
-      title: kind === 'post' ? '跳到指定日期 · 动态日历'
-        : (kind === 'bill' ? '跳到指定日期 · 记账日历' : '跳到指定日期 · 待办日历'),
+      title: '跳到指定日期 · 首页日历',
       body: `
         <div class="field"><span>年</span>
           <input type="number" data-mk="jy" min="1900" max="2200" value="${yy}" inputmode="numeric"></div>
@@ -1348,93 +1534,355 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const dim = new Date(y, m, 0).getDate();
     const d = Math.min(dim, Math.max(1, Math.round(Number(modalValue('jd')) || 1)));
     const key = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    if (kind === 'post') {
-      state.postCalCursor = { y, m: m - 1 };
-      state.postCalDay = key;
-    } else if (kind === 'bill') {
-      /* v4.9.0 需求 2：记账日历跳月 —— 跳完顺手把当月聚合拉回来 */
-      state.billCalCursor = { y, m: m - 1 };
-      state.billCalDay = key;
-      state.billCalDayBills = null;
-      refreshBillCalendar().then(render).catch(() => {});
-    } else {
-      state.cursor = { y, m: m - 1 };
-      state.selected = key;
-    }
+    /* v6.0.1：只有首页一张月历了，跳完必须把「当月账目聚合 + 那天明细」一起拉回来 */
+    state.cursor = { y, m: m - 1 };
+    state.selected = key;
+    state.homePostId = 0;
+    state.homeDayLoaded = '';
+    state.homeDayBills = null;
     closeModal();
     render();
+    Promise.all([refreshHomeMonth(), refreshHomeDay()]).then(render).catch(() => {});
   }
 
-  function calendarHtml() {
+  /** 动态按「哪一天发的」归堆 —— 首页日历的圆点与当天聚合都吃这一份 */
+  function postsByDate() {
+    const map = new Map();
+    state.posts.forEach((p) => {
+      const k = dateKey(new Date(p.publishedAt || p.createdAt));
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(p);
+    });
+    return map;
+  }
+
+  /**
+   * v4.5.0 需求 4：「那天写的共创」也单独归一次日。
+   *
+   * 共创有自己的创建时间，可能和原帖不是同一天（前天发帖、昨天补充）。
+   * 只按**原帖**的 createdAt 分组的话，昨天那一格看起来「什么都没有」，
+   * 共创内容在日历上彻底消失。
+   *
+   * ★ 只收「与原帖不同天」的共创：同一天的那条在原帖卡片里已经看得到，
+   *   再列一遍就是重复内容。跨天的这条会标注「补充了 X 的动态」，
+   *   既能在日历上被发现，也不会让人误以为是一篇新动态。
+   */
+  function contribExtrasByDate() {
+    const map = new Map();
+    state.posts.forEach((p) => {
+      const postKey = dateKey(new Date(p.publishedAt || p.createdAt));
+      for (const c of (p.contributions || [])) {
+        const ck = dateKey(new Date(c.createdAt));
+        if (!ck || ck === postKey) continue;
+        if (!map.has(ck)) map.set(ck, []);
+        map.get(ck).push({ post: p, contrib: c, postKey });
+      }
+    });
+    return map;
+  }
+
+  /* ═══ 首页日历（v6.0.1）══════════════════════════════════════════════
+     原来待办 / 动态 / 记账各有一张自己的月历，同一件「某一天发生了什么」
+     要在三个页签里翻三次；三张月历长得几乎一样，却各自记着「我翻到了哪个月」。
+     现在合成一张：格子上三类标记点（待办 / 动态 / 账目），下面接「当天聚合」。
+
+     ★ 为什么复用 state.cursor / state.selected：
+       这两个字段本来就是「月历光标 + 选中日」，原先只有待办日历在用。
+       待办日历撤掉后正好归这里 —— 翻月、点日期、跳转这些老行为一个字都不用改。
+     ★ 记账必须单独拉（GET /api/bills/calendar?month=YYYY-MM）：
+       待办与动态本地已有全量数据，账目只有服务端按月聚合。而且**认月份** ——
+       homeMonthLoaded 不是当前月就不画金额，否则从 11 月翻回 12 月那一瞬间，
+       格子里还挂着 11 月的账，看上去像是「这个月花了这么多」。
+     ═══════════════════════════════════════════════════════════════════ */
+
+  function homeMonthKey() {
     const { y, m } = state.cursor;
-    const byDate = todosByDate([y - 1, y, y + 1]);   // 月视图首尾可能跨年
+    return y + '-' + String(m + 1).padStart(2, '0');
+  }
+
+  async function refreshHomeMonth() {
+    const key = homeMonthKey();
+    state.homeMonth = await api('/api/bills/calendar?month=' + key);
+    state.homeMonthLoaded = key;
+  }
+
+  /** 选中那天的账单明细（当月聚合里那天没有账就不发请求） */
+  async function refreshHomeDay() {
+    const key = state.selected || todayKey();
+    if (state.homeMonthLoaded === homeMonthKey()) {
+      const dm = ((state.homeMonth && state.homeMonth.days) || []).find((d) => d.date === key);
+      if (!dm || !dm.count) {
+        state.homeDayBills = [];
+        state.homeDayLoaded = key;
+        return;
+      }
+    }
+    const qs = new URLSearchParams({ from: key, to: key, limit: '50' });
+    const out = await api('/api/bills?' + qs.toString());
+    state.homeDayBills = out.bills || [];
+    state.homeDayLoaded = key;
+  }
+
+  /** 翻月 / 回今天：记账聚合要跟着重拉，否则金额与圆点还停在上一月 */
+  function homeShiftMonth(delta) {
+    state.cursor.m += delta;
+    if (state.cursor.m < 0) { state.cursor.m = 11; state.cursor.y--; }
+    if (state.cursor.m > 11) { state.cursor.m = 0; state.cursor.y++; }
+    state.calAnim = delta > 0 ? 'left' : 'right';   // render() 消费一次后清空
+    /* 选中日跟着落到新月份的同一天，越界夹到月末 —— 否则翻到 11 月后
+       「当天聚合」还挂着 12 月 31 日，而这一屏明明是 11 月。 */
+    const dim = new Date(state.cursor.y, state.cursor.m + 1, 0).getDate();
+    const day = Math.min(Number(String(state.selected || '').slice(8, 10)) || 1, dim);
+    state.selected = `${state.cursor.y}-${String(state.cursor.m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    state.homePostId = 0;
+    render();
+    Promise.all([refreshHomeMonth(), refreshHomeDay()]).then(render).catch(() => {});
+  }
+
+  function homeToday() {
+    const n = new Date();
+    state.cursor = { y: n.getFullYear(), m: n.getMonth() };
+    state.selected = todayKey();
+    state.homePostId = 0;
+    render();
+    Promise.all([refreshHomeMonth(), refreshHomeDay()]).then(render).catch(() => {});
+  }
+
+  /** 点某天：换成「那一天的聚合」。日账单明细按需拉，不等它也能先画出来 */
+  function homePickDate(key) {
+    state.selected = key;
+    state.homePostId = 0;
+    state.homeDayLoaded = '';
+    state.homeDayBills = null;
+    render();
+    refreshHomeDay().then(render).catch(() => {});
+  }
+
+  function homeHtml() {
+    /* 当天聚合里点开一条动态 → 就地换成动态详情（同一页，不是弹窗也不是跳页签）。
+       理由与动态页详情一致：点赞 / 评论 / 一起写全以「改完重绘整页」收尾，
+       做成页内视图后重绘的就是它本身，数据天然同步。 */
+    if (state.homePostId) {
+      const p = state.posts.find((x) => Number(x.id) === Number(state.homePostId));
+      if (p) return postDetailHtml(p, { act: 'home-post-close', title: '当天动态' });
+      state.homePostId = 0;
+    }
+    return homeCalHtml() + homeAggHtml();
+  }
+
+  /* v6.0.4：ISO 周序号（周一为一周之始，与表头「一二三四五六日」同基准）。
+     月历左侧那一列「第几周」用它 —— 不能用「本月第几周」，否则跨月的那一行
+     会同时属于两个月，两个都算对、却对不上。 */
+  function isoWeekNo(d) {
+    const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+    const wd = t.getUTCDay() || 7;
+    t.setUTCDate(t.getUTCDate() + 4 - wd);
+    const ys = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+    return Math.ceil((((t - ys) / 86400000) + 1) / 7);
+  }
+
+  function homeCalHtml() {    const { y, m } = state.cursor;
+    const byTodo = todosByDate([y - 1, y, y + 1]);   // 月视图首尾可能跨年
+    const byPost = postsByDate();
+    const byExtra = contribExtrasByDate();
+    const billsOk = state.homeMonthLoaded === homeMonthKey();
+    const byBill = new Map(((billsOk && state.homeMonth && state.homeMonth.days) || [])
+      .map((d) => [d.date, d]));
     const first = new Date(y, m, 1);
-    const startOffset = first.getDay();               // 周日开头
+    /* demo 的月历是周一起头（一 二 三 四 五 六 日）。
+       老代码是周日起头 —— 同一张网格、同一个 startOffset 公式换个基准即可。 */
+    const startOffset = (first.getDay() + 6) % 7;
     const daysInMonth = new Date(y, m + 1, 0).getDate();
+    let nTodo = 0;
+    let nPost = 0;
+    /* v6.7.0 需求 4：月统计的待办按「条」算，重复事件一个月只算 1 次。
+       原来是把每天格子里的条数累加 —— 一条「每天」的待办在 31 天的月份会被
+       数成 31 条，数字一进月就虚高。这里用 id 去重：跨天待办、重复事项
+       在本月都只贡献 1。 */
+    const todoSeen = new Set();
     const cells = [];
 
-    for (let i = 0; i < 42; i++) {
+    /* v6.0.7：按本月实际需要算行数 —— 老代码死守 42 格，2026-12 只需要 5 行，
+       第 6 行整行都是下月 4–10 号，手机上一整行 50px 白占，首屏因此少看两条待办。
+       通行做法：末行至少含一个本月日期，不够才补。 */
+    const calRows = Math.ceil((startOffset + daysInMonth) / 7);
+    for (let i = 0; i < calRows * 7; i++) {
+      /* v6.0.4：每 7 格的前面插一格周号 —— 月历因此多出左侧一列「第几周」。
+         含今天的那一行加 .now：扫一眼就知道现在第几周，不用自己去数。 */
+      if (i % 7 === 0) {
+        const rowStart = new Date(y, m, i - startOffset + 1);
+        let rowHasToday = false;
+        for (let k = 0; k < 7; k++) {
+          if (dateKey(new Date(y, m, i - startOffset + 1 + k)) === todayKey()) { rowHasToday = true; break; }
+        }
+        cells.push(`<span class="cal-wk${rowHasToday ? ' now' : ''}" aria-hidden="true">${isoWeekNo(rowStart)}</span>`);
+      }
       const dayNum = i - startOffset + 1;
       const d = new Date(y, m, dayNum);
       const key = dateKey(d);
       const other = dayNum < 1 || dayNum > daysInMonth;
-      const list = byDate.get(key) || [];
+      const nT = (byTodo.get(key) || []).length;
+      const nP = (byPost.get(key) || []).length + (byExtra.get(key) || []).length;
+      const bil = byBill.get(key);
+      if (!other) {
+        for (const t of (byTodo.get(key) || [])) {
+          if (todoSeen.has(t.id)) continue;
+          todoSeen.add(t.id);
+          nTodo++;
+        }
+        nPost += nP;
+      }
       const label = Lunar.dayLabel(d.getFullYear(), d.getMonth() + 1, d.getDate());
       const l = Lunar.solar2lunar(d.getFullYear(), d.getMonth() + 1, d.getDate());
-      const isFest = !!(l && l.festival) || /节$/.test(label) || /^(春节|元宵|端午|中秋|除夕|元旦|清明)$/.test(label);
-      const dots = list.slice(0, 3).map((t) => `<i class="${(Repeat.rule(t) ? (key === todayKey() && !!t.doneToday) : !!t.done) ? 'done' : ''}"></i>`).join('');
+      const fest = !!(l && l.festival) || /^(春节|元宵|端午|中秋|除夕|元旦|清明)$/.test(label);
+      /* 三类标记点：圆点=待办 / 菱形=动态 / 圆角方=账目（三种形状，不只靠颜色区分，
+         色弱和暗色主题下也分得清）。没有的那一类不画空点占位。 */
+      const mark = (nT ? '<i class="d-todo"></i>' : '')
+        + (nP ? '<i class="d-post"></i>' : '')
+        + (bil && bil.count ? '<i class="d-bill"></i>' : '');
       cells.push(
-        `<button type="button" class="cal-cell${other ? ' other' : ''}${key === todayKey() ? ' today' : ''}${key === state.selected ? ' selected' : ''}" data-act="pick-date" data-date="${key}">` +
+        `<button type="button" class="cal-cell hcell${other ? ' other' : ''}` +
+        `${key === todayKey() ? ' today' : ''}${key === state.selected ? ' selected' : ''}"` +
+        ` data-act="pick-date" data-date="${key}"` +
+        ` aria-label="${d.getDate()} 日，待办 ${nT} 条，动态 ${nP} 条">` +
         `<span class="d-num">${d.getDate()}</span>` +
-        `<span class="d-sub${isFest ? ' fest' : ''}">${esc(label)}</span>` +
-        `<span class="dots">${dots}</span>` +
+        `<span class="d-sub${fest ? ' fest' : ''}">${esc(label)}</span>` +
+        `<span class="dots hdots">${mark}</span>` +
         '</button>',
       );
     }
 
     const headLunar = Lunar.solar2lunar(y, m + 1, 15);
+    const spend = billsOk && state.homeMonth ? state.homeMonth.monthExpenseCents : 0;
+    /* v6.7.0 需求 4：底下那行图例改成「选中这一天」的三类计数 ——
+       原来写「点日期看当天」是教程式说明（点一下就知道，不必写在卡上），
+       而这块地方正好空着，用来交代「你点的这天有什么」更值。 */
+    const selKey = state.selected || todayKey();
+    const selTodoN = new Set((byTodo.get(selKey) || []).map((t) => t.id)).size;
+    const selPostN = (byPost.get(selKey) || []).length + (byExtra.get(selKey) || []).length;
+    const selBillN = Number(((byBill.get(selKey) || {}).count)) || 0;
     return `
-      <div class="card cal-only">
-        <div class="cal-head">
-          <div class="cal-title">
-            <button type="button" class="cal-jump" data-act="cal-jump" title="点击跳转到指定年月日">${y}年${m + 1}月</button>
-            <span>${headLunar ? `${headLunar.ganzhi}年 · ${headLunar.zodiac}年` : ''}</span>
-          </div>
-          <div class="cal-nav">
-            <button type="button" class="icon-btn" data-act="cal-prev" title="上个月">‹</button>
+      <div class="cal-hero hg-hero">
+        <div class="ch-row">
+          <button type="button" class="ch-jump" data-act="cal-jump" title="点击跳转到指定年月日">
+            <h1>${m + 1} 月<small>${y}</small></h1>
+          </button>
+          <div class="ch-nav">
+            <button type="button" class="icon-btn" data-act="cal-prev" title="上个月" aria-label="上个月">‹</button>
             <button type="button" class="btn-ghost btn-sm" data-act="cal-today">今天</button>
-            <button type="button" class="icon-btn" data-act="cal-next" title="下个月">›</button>
+            <button type="button" class="icon-btn" data-act="cal-next" title="下个月" aria-label="下个月">›</button>
           </div>
         </div>
-        <div class="cal-week">${WEEK_CN.map((w, i) => `<span class="${i === 0 ? 'wk' : ''}">${w}</span>`).join('')}</div>
-        <div class="cal-grid" data-cal="todo">${cells.join('')}</div>
+        <div class="ch-stat">
+          <span><i class="lg d-todo"></i>待办 <b>${nTodo}</b></span>
+          <span><i class="lg d-post"></i>动态 <b>${nPost}</b></span>
+          <span><i class="lg d-bill"></i>支出 <b>¥${fmtYuan(spend)}</b></span>
+        </div>
+        ${headLunar ? `<div class="ch-lunar">${esc(headLunar.ganzhi)}年 · ${esc(headLunar.zodiac)}年</div>` : ''}
+        <div class="cal-week"><span class="cal-wk-h" aria-hidden="true">周</span>${['一', '二', '三', '四', '五', '六', '日']
+          .map((w) => `<span class="${'六日'.indexOf(w) >= 0 ? ' wk' : ''}">${w}</span>`).join('')}</div>
+        <div class="cal-grid" data-cal="home">${cells.join('')}</div>
+        <div class="ch-legend">
+          <span><i class="lg d-todo"></i>待办 <b>${selTodoN}</b></span>
+          <span><i class="lg d-post"></i>动态 <b>${selPostN}</b></span>
+          <span><i class="lg d-bill"></i>账目 <b>${selBillN}</b></span>
+        </div>
       </div>`;
   }
 
-  function dayPanelHtml() {
-    const key = state.selected;
+  function homeAggHtml() {
+    const key = state.selected || todayKey();
     const [y, m, d] = key.split('-').map(Number);
     const lunar = Lunar.solar2lunar(y, m, d);
     const term = Lunar.solarTerm(y, m, d);
-    const list = (todosByDate([y]).get(key) || []);
-    const dateObj = new Date(y, m - 1, d);
     const isToday = key === todayKey();
+    const todos = todosByDate([y]).get(key) || [];
+    const posts = postsByDate().get(key) || [];
+    const extras = contribExtrasByDate().get(key) || [];
+    const bills = state.homeDayLoaded === key ? (state.homeDayBills || []) : null;
+    const spend = bills
+      ? bills.filter((b) => b.kind !== 'income').reduce((s, b) => s + (b.amountCents || 0), 0)
+      : 0;
+    const nPost = posts.length + extras.length;
+    const week = WEEK_CN[new Date(y, m - 1, d).getDay()];
+    const empty = !todos.length && !nPost && bills !== null && !bills.length;
+
+    const TODO_ROW = (t) => todoHtml(t, { showDate: false, dayKey: key });
+    /* 动态那一行点开的是**原帖详情**（共创就挂在原帖下面），所以 extras 也指向 post.id */
+    const POST_ROW = (p) => `
+        <div class="li ag-row" data-act="home-post-open" data-id="${p.id}" role="button" tabindex="0"
+             title="查看这条动态">
+          ${avatarHtml(p.ownerName)}
+          <div class="li-b">
+            <b>${esc(p.ownerName)} 发布了动态</b>
+            <small>${esc(fmtTime(p.publishedAt || p.createdAt))}${p.content
+              ? ` · ${esc(p.content.slice(0, 20))}${p.content.length > 20 ? '…' : ''}` : ''}</small>
+          </div>
+          <span class="li-go">›</span>
+        </div>`;
+    const EXTRA_ROW = (it) => `
+        <div class="li ag-row" data-act="home-post-open" data-id="${it.post.id}" role="button" tabindex="0"
+             title="查看这条动态">
+          ${avatarHtml(it.contrib.ownerName)}
+          <div class="li-b">
+            <b>${esc(it.contrib.ownerName)} 一起写了动态</b>
+            <small>补充 ${esc(it.post.ownerName)} ${esc(humanDate(it.postKey))} 的动态 · ${esc(fmtTime(it.contrib.createdAt))}</small>
+          </div>
+          <span class="li-go">›</span>
+        </div>`;
+    const BILL_ROW = (b) => `
+        <div class="li ag-row" data-act="home-bill-open" data-id="${b.id}" role="button" tabindex="0"
+             title="看这笔账">
+          <span class="ag-ico">${mi('receipt')}</span>
+          <div class="li-b">
+            <b>${esc(b.category)}<span class="money ${b.kind === 'income' ? 'in' : 'out'}">${moneySigned(b.kind, b.amountCents)}</span></b>
+            <small>${esc(b.ownerName)}${b.note ? ` · ${esc(b.note)}` : ''}${b.platform ? ` · ${esc(b.platform)}` : ''}</small>
+          </div>
+          <span class="li-go">›</span>
+        </div>`;
 
     return `
-      <div class="card day-panel cal-only">
-        <div class="day-panel-head">
-          <div class="day-date">
-            <b>${humanDate(key)} 星期${WEEK_CN[dateObj.getDay()]}</b>
-            <span class="lunar">${lunar ? `${lunar.monthName}${lunar.dayName}` : ''}</span>
-            ${lunar && lunar.festival ? `<span class="tag-fest">${esc(lunar.festival)}</span>` : ''}
-            ${!lunar || !lunar.festival ? (term ? `<span class="tag-fest">${esc(term)}</span>` : '') : ''}
-            ${isToday ? '<span class="badge date">今天</span>' : ''}
+      <div class="card day-agg">
+        <div class="da-head">
+          <div class="da-date">
+            <b>${m}月${d}日 星期${week}</b>
+            <small>${lunar ? `${esc(lunar.monthName)}${esc(lunar.dayName)}` : ''}${term ? ` · ${esc(term)}` : ''}${isToday ? ' · 今天' : ''}</small>
           </div>
-          <button type="button" class="btn-primary btn-sm" data-act="todo-new" data-date="${key}"><span class="ico ico-todo-new" aria-hidden="true"></span>待办</button>
+          <span class="pill">当天聚合</span>
         </div>
-        ${list.length
-          ? list.map((t) => todoHtml(t, { showDate: false, dayKey: key })).join('')
-          : '<div class="empty" style="padding:16px"><span class="em">🗓️</span>这一天还没有安排</div>'}
+
+        <section class="ag-sec">
+          <div class="ag-head">
+            <h4>${mi('todo-new')}待办${todos.length ? `<span class="pill">${todos.length}</span>` : ''}</h4>
+            <button type="button" class="ag-add" data-act="todo-new" data-date="${key}"
+                    title="给这一天加一条待办" aria-label="给这一天加一条待办">＋</button>
+          </div>
+          ${todos.length ? todos.map(TODO_ROW).join('') : '<div class="ag-empty">这一天没有安排</div>'}
+        </section>
+
+        <section class="ag-sec">
+          <div class="ag-head">
+            <h4>${mi('post-new')}动态${nPost ? `<span class="pill">${nPost}</span>` : ''}</h4>
+            <button type="button" class="ag-add" data-act="post-compose"
+                    title="发一条动态" aria-label="发一条动态">＋</button>
+          </div>
+          ${nPost ? posts.map(POST_ROW).join('') + extras.map(EXTRA_ROW).join('')
+            : '<div class="ag-empty">这一天没有动态</div>'}
+        </section>
+
+        <section class="ag-sec">
+          <div class="ag-head">
+            <h4>${mi('receipt')}记账${bills ? (bills.length ? `<span class="pill">${bills.length} 笔</span>` : '') : ''}</h4>
+            ${bills && bills.length
+              ? `<span class="ag-sum">支出 ¥${fmtYuan(spend)}</span>`
+              : `<button type="button" class="ag-link" data-act="home-goto-bills">去记账 ›</button>`}
+          </div>
+          ${bills === null
+            ? '<div class="ag-empty">正在读这一天的账…</div>'
+            : (bills.length ? bills.map(BILL_ROW).join('') : '<div class="ag-empty">这一天没有记账</div>')}
+        </section>
+
+        ${empty ? '<div class="ag-foot">这一天全空着 —— 正好安排点什么。</div>' : ''}
       </div>`;
   }
 
@@ -1496,8 +1944,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     }
     /* ★ 挑图标的标准是「18px 里认得出形状」：❗ 在 Windows 上是细红杠 → 用旗；
        💤 在 18px 会糊成色块 → 用月亮。线描 SVG 不再受各系统字体字形影响。 */
-    if (t.priority === 'high') list.push({ key: 'high', label: '重要', desc: '标成了重要事项，列表里排在最前' });
-    if (t.priority === 'low') list.push({ key: 'low', label: '稍后再说', desc: '标成了「稍后」，不催也不排在前面' });
+    /* v6.0.5：重要程度整体下线 —— 这两枚角标连同表单里的选择器一起去掉了。
+       库里的列保留（老数据不破坏），但不再读、不再写、不再显示。 */
     if (t.visibility === 'private') list.push({ key: 'priv', label: '可见范围', desc: visBadgeText(t) });
     if (t.repeatEnded) {
       list.push({
@@ -1595,6 +2043,12 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           : '到点当天提醒')}">${mi('alarm')} 下次提醒 ${esc(text || '—')}` +
           `${advance > 0 ? `<i class="adv-tag">提前${advance}天</i>` : ''}</span>`);
       }
+      /* v6.7.0 需求 1：今天这一次已经勾过 → 明确写出来。
+         不写的话这一行只剩「下次提醒 明天 08:00」，用户会以为刚才那一下勾丢了
+         （周期卡本身就是「它还在」的地方，必须能看出「今天已经做过」）。 */
+      if (t.doneToday) {
+        meta.push('<span class="badge done-today" title="今天这一次已完成，明天 / 下个周期照常提醒">✓ 今天已完成</span>');
+      }
       /* v4.19.0 需求 2-1：重复事项的关键信息补全 —— 旧版只有一个短徽标（「每天」）
          和「下次提醒」，看不出「几点提醒、这个点是哪来的」。
          现在把三件事拆开讲清楚：
@@ -1632,7 +2086,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     }
     if (t.startTime && !t.repeat && !t.repeatRule) meta.push(`<span>${mi('clock')} ${esc(t.startTime)}${t.endTime ? '–' + esc(t.endTime) : ''}</span>`);
     if (t.participants.length) meta.push(`<span>${mi('users')} ${esc(t.participants.join('、'))}</span>`);
-    if (!o.hideOwner && t.ownerName) meta.push(`<span>${mi('user')} ${esc(t.ownerName)}</span>`);
+    /* v6.0.7：创建人已经出现在参与人里时不再重复 —— 家庭场景里「妈妈 妈妈」两个并排，
+       看着像渲染出了问题。只有「别人建的、我又不是参与人」时，创建人才有信息量。 */
+    if (!o.hideOwner && t.ownerName && !t.participants.includes(t.ownerName)) {
+      meta.push(`<span>${mi('user')} ${esc(t.ownerName)}</span>`);
+    }
 
     // ★ v1.6.0：徽标不再单独占一行（那样每条待办的高度会随徽标数量变化），
     //   统一并进 meta 行 —— 既保证「所有信息都留了位置」，也让每条高度一致。
@@ -1757,20 +2215,12 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
      顶栏与页签里已经交代过一次，再来一行 h1 只是把首屏内容又往下推一屏。
      「我的」页的昵称大标题保留（那是身份区，不是页名重复）。 */
 
-  /* v4.9.0 需求 3：日历页签顶部的视图切换工具条 —— 交互与动态模块的
-     「动态流 / 按日历看」完全一致（seg-mini 分段 + 右侧主操作按钮）。 */
-  function todoToolsHtml() {
-    return `
-      <div class="card card-pad todo-view-tools">
-        <div class="list-tools">
-          <div class="segmented seg-mini" data-act="todo-view">
-            <button type="button" data-view="list" class="${state.todoView !== 'calendar' ? 'on' : ''}">待办列表</button>
-            <button type="button" data-view="calendar" class="${state.todoView === 'calendar' ? 'on' : ''}">日历查看</button>
-          </div>
-          <button type="button" class="btn-primary btn-sm" data-act="todo-new"><span class="ico ico-todo-new" aria-hidden="true"></span>待办</button>
-        </div>
-      </div>`;
-  }
+  /* v6.0.1：日历统一在首页之后，这一页只剩列表 ——
+     「待办列表 / 日历查看」分段连同它一起撤掉（只剩一个选项的分段不是选择，是噪音）。
+     工具条里只留那颗「＋ 待办」，它原来被分段挤在右边，现在独占整行右侧。 */
+  /* v6.0.2：待办页原来那张「只有一颗 ＋ 待办」的工具条卡整块删掉 ——
+     一张卡只装一个按钮，既占首屏高度又让人以为下面还有内容。
+     新增入口改回右下角的悬浮 ＋（与动态、记录本同一位置、同一手感）。 */
 
   /* ═══ 待办时间分组（v5.0.9 · 方案 C）═══════════════════════════════
      ★ 为什么分：原来一屏十几条待办平铺在一起，「昨天就该做的」和「下个月的」
@@ -1815,6 +2265,32 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>`).join('');
   }
 
+  /* v6.5.0：筛选行（全部 / 未完成 / 已完成 + 计数 + 放大镜）单独成一份 ——
+     PC 端要并进顶栏那一行（与「已同步」同一行），手机 / 平板仍留在页面里，
+     两处用同一段 HTML，口径不会各自跑偏。 */
+  function todoToolsRowHtml() {
+    const all = mainTodos();
+    const undone = all.filter((t) => !todoDoneOf(t)).length;
+    const searchOpen = !!state.todoSearchOpen || !!state.todoQuery.trim();
+    return `
+        <div class="list-tools todo-filter-row">
+          <!-- v5.0.9（方案 C）：筛选从分段控件改成胶囊 —— 分段控件的「灰底 + 白块」
+               是一块实心色板，在零阴影的界面上比内容还重；胶囊只在自己被选中时才铺色。
+               data-act / data-filter / .on 三个钩子原样保留。 -->
+          <div class="chip-row" data-act="todo-filter">
+            <button type="button" class="chip${state.todoFilter === 'all' ? ' on' : ''}" data-filter="all">全部</button>
+            <button type="button" class="chip${state.todoFilter === 'pending' ? ' on' : ''}" data-filter="pending">未完成</button>
+            <button type="button" class="chip${state.todoFilter === 'done' ? ' on' : ''}" data-filter="done">已完成</button>
+          </div>
+          <span class="todo-count-mini" title="全部 ${all.length} 条，其中 ${undone} 条还没完成">未完成 ${undone} / 共 ${all.length}</span>
+          <!-- v6.0.3：搜索钮回到页面内容右上角（与动态、记录本同一位置）。
+               v6.0.2 曾把它统一收进顶部菜单条 —— 那条是导航，导航上不该有「操作」。 -->
+          <button type="button" class="btn-icon todo-search-toggle${searchOpen ? ' on' : ''}"
+                  data-act="app-search" title="搜索待办" aria-label="搜索待办"><span class="ico ico-search" aria-hidden="true"></span></button>
+        </div>
+`;
+  }
+
   function todoListHtml() {
     const list = filteredTodos();
     const shown = list.slice(0, state.todoShown);
@@ -1831,26 +2307,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const searchOpen = !!state.todoSearchOpen || !!state.todoQuery.trim();
     return `
       <div class="card card-pad todo-list-card list-only">
-        <div class="list-tools todo-filter-row">
-          <!-- v5.0.9（方案 C）：筛选从分段控件改成胶囊 —— 分段控件的「灰底 + 白块」
-               是一块实心色板，在零阴影的界面上比内容还重；胶囊只在自己被选中时才铺色。
-               data-act / data-filter / .on 三个钩子原样保留。 -->
-          <div class="chip-row" data-act="todo-filter">
-            <button type="button" class="chip${state.todoFilter === 'all' ? ' on' : ''}" data-filter="all">全部</button>
-            <button type="button" class="chip${state.todoFilter === 'pending' ? ' on' : ''}" data-filter="pending">未完成</button>
-            <button type="button" class="chip${state.todoFilter === 'done' ? ' on' : ''}" data-filter="done">已完成</button>
-          </div>
-          <span class="todo-count-mini" title="全部 ${all.length} 条，其中 ${undone} 条还没完成">未完成 ${undone} / 共 ${all.length}</span>
-          <button type="button" class="btn-icon todo-search-toggle${searchOpen ? ' on' : ''}"
-                  data-act="todo-search-toggle" title="搜索待办" aria-label="搜索待办"><span class="ico ico-search" aria-hidden="true"></span></button>
-        </div>
+        ${isWide() ? '' : todoToolsRowHtml()}
         ${searchOpen ? `<div class="todo-search-row">${searchBarHtml({
           act: 'todo-search', clearAct: 'todo-q-clear', preserve: 'todo-q',
           placeholder: '搜索待办', value: state.todoQuery,
         })}</div>` : ''}
         ${shown.length
           ? todoGroupsHtml(shown)
-          : '<div class="empty"><span class="em">📝</span>没有符合条件的待办</div>'}
+          : '<div class="empty"><span class="em"><span class="ico ico-note" aria-hidden="true"></span></span>没有符合条件的待办</div>'}
         ${rest > 0 ? `<button type="button" class="btn-ghost btn-more" data-act="todo-more">加载更多（还有 ${rest} 条）</button>` : ''}
         ${state.todoTruncated
           ? `<div class="note-box todo-trunc">⚠️ 这条列表一次最多加载 ${state.todos.length} 条（家庭里共有 ${state.todoTotal} 条）。
@@ -1871,26 +2335,33 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   function repeatListHtml() {
     /* v4.10.0：周期判定改走 repeat.js 的统一读取（repeat_rule 优先、repeat 回落），
        「每天」这种只存在于 repeat_rule 的规则也能进周期区块。
-       v4.28.8：**手动结束的也留在这里**，但带「已结束」徽标 ——
-       它是用户找回一条停掉的重复提醒的唯一入口（主列表按落点走，结束后就没有它了）。
-       v4.28.15：**按结束条件收口的不留在这里**（repeatClosed）——
-       条件满足了就该算完成，已经移到主列表的「已完成」里；这里的计数也不能再算它，
-       否则卡片会一直写着「周期提醒 3 条」，点开却只剩 2 条。 */
+       v6.6.0 需求 8：**完结了的一律不在这里**（repeatClosed）——
+       不管是按结束条件到期、还是用户手动点了「结束重复」，都移到主列表的「已完成」里；
+       这里的计数也不能再算它们，否则卡片会一直写着「周期提醒 3 条」，点开却只剩 2 条。
+       恢复入口在编辑页的「恢复重复」（todos.resumeRepeat）。 */
     const all = state.todos.filter((t) => !!Repeat.rule(t) && !t.quick && !t.repeatClosed);
     if (!all.length) return '';
     const open = state.repeatOpen;
     const list = repeatTodos();
+    /* v6.7.0 需求 1：今天已经勾过的有几条要写在标题上。
+       每天 / 每周这类事项勾完今天会从主列表消失、回到这张卡里；卡默认收起，
+       只写「3 条」的话用户看不出「我刚勾的那条进来了没有」。 */
+    const doneTodayN = all.filter((t) => t.doneToday).length;
     /* v4.28.9 需求 1：删掉展开后那段说明（「这些事项按周期到时间就会自动提醒…」）。
-       这张卡里就是一份清单，点开是为了看 / 改 / 结束重复，不是为了读一段解释。 */
+       这张卡里就是一份清单，点开是为了看 / 改 / 结束重复，不是为了读一段解释。
+       ★ v6.7.0：不再强制 noTick —— 今天正好是落点的那条要能直接勾 / 取消勾。
+         todoHtml 自己判得出「今天是不是它的落点」：不是落点就画静态 🔁。 */
     const body = open
       ? (list.length
-        ? list.map((t) => todoHtml(t, { noTick: true })).join('')
+        ? list.map((t) => todoHtml(t)).join('')
         : '<div class="empty" style="padding:14px"><span class="em"><span class="ico ico-search" aria-hidden="true"></span></span>没有匹配的周期提醒事项</div>')
       : '';
     return `
       <div class="card card-pad repeat-list-card list-only${open ? ' open' : ''}">
         <button type="button" class="repeat-toggle" data-act="repeat-toggle" aria-expanded="${open ? 'true' : 'false'}">
-          <span class="section-title">周期提醒<span class="count-pill">${all.length} 条</span></span>
+          <span class="section-title">周期提醒<span class="count-pill">${all.length} 条</span>${doneTodayN
+            ? `<span class="count-pill count-ok" title="今天已经勾过的（明天 / 下个周期照常提醒）">今天已完成 ${doneTodayN}</span>`
+            : ''}</span>
           <span class="repeat-caret">${open ? '收起' : '展开'}<i>${open ? '⌃' : '⌄'}</i></span>
         </button>
         ${body}
@@ -2043,34 +2514,70 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>`;
   }
 
-  function momentsHtml() {
-    /* ★ v4.3.2 需求 4：发帖前已选好的图片要能点开看大图。
-       旧写法只在 <div class="thumb"> 里放了个 <img>，没挂任何动作 —— 点它等于点空白，
-       用户在上传后想确认「选的是不是这张」时没辙。
-       现在给 img 挂上 img-view（与正文里的图片同一个动作），并让外层容器带 data-gal，
-       于是灯箱进去之后还能左右翻看这一组，和发完帖之后的体验完全一致。
-       `×` 删除按钮是 img 的兄弟节点、自己带 data-act，不会被 img-view 抢走点击。 */
-    /* v4.28.9 需求 6：发帖器搬进弹窗（openComposeForm），这三个变量也跟着搬过去 ——
-       页面这边现在只剩「✍️ 动态」入口和角标，不再渲染发帖面板。 */
+  /* ═══ 动态（v6.0.1 照 quad/1-核心-青禾.html 重构）═══════════════
 
+     版式：页头（标题 + 一句）→ 标签胶囊行 → 两列瀑布流卡片 → 右下悬浮＋。
+     原来是一张「工具卡」里塞了分段、发帖按钮、标签、搜索，下面每篇动态一张大卡；
+     一屏只能看到一条动态，翻起来很累。现在一屏能扫四条，点进去才是全文、图片、
+     视频、共创与评论。
+
+     ★ 功能一件没少，只是「在哪」变了：
+         · 发帖      → 悬浮按钮（草稿条数角标跟着搬过去）
+         · 搜索      → 标签行最右的放大镜（原来就在这）
+         · 动态流/日历 → 页头右侧的分段（data-act="post-view" 原样未动）
+         · 全文/图片/视频/共创/点赞/评论/⋯菜单 → 详情页（postDetailHtml）
+     ★ 瀑布流用 CSS columns，卡片本身是 div（不是 button）：
+       里面还要放「♡ 点赞」这种真按钮，button 套 button 是非法结构。 */
+
+  /* v6.5.0：动态的分类行（#标签胶囊 + 放大镜）。手机 / 平板用页面版，
+     PC 端并进顶栏 —— 与待办、记录本同一套做法。 */
+  /* v6.6.0 需求 7：inline=true 时放大镜进 chips 流（手机 / 平板），
+     否则留在右端独立一列（PC 顶栏，chips 是 nowrap 横向滚动）。 */
+  function postTagRowHtml(inline) {
     const tags = allPostTags();
-    /* v4.28.5：两排标签各管各的 —— 标签行这排**只筛动态**，
-       发帖弹窗里那排**只加进这次发布**。
-       v4.28.9 需求 6：
-         · 标签行最右侧放放大镜（搜索入口），不再单独占一行；
-         · 删掉行首那个「标签」二字 —— 一排 #xxx 是什么，不需要文字解释。 */
     const postSearchOpen = !!state.postSearchOpen || !!state.postQuery.trim();
-    /* v4.28.9 需求 6：放大镜挂在标签行的**外层**（align-items:flex-start），
-       这样标签换行时它仍然停在第一行最右，而不会跟着跑到底部。 */
-    const tagChips = `<div class="tag-row">`
-      + `<div class="tag-filter">`
+    const btn = `<button type="button" class="btn-icon post-search-toggle${postSearchOpen ? ' on' : ''}"
+              data-act="app-search" title="搜索动态" aria-label="搜索动态"><span class="ico ico-search" aria-hidden="true"></span></button>`;
+    return `<div class="tag-row">`
+      + `<div class="tag-filter tf-with-search"><div class="tf-chips">`
       + `<button type="button" class="chip${state.postTag === '' ? ' on' : ''}" data-act="post-tag" data-tag="">全部</button>`
       + tags.map((t) =>
         `<button type="button" class="chip${state.postTag === t ? ' on' : ''}" data-act="post-tag" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')
+      + (inline ? btn : '')
       + `</div>`
-      + `<button type="button" class="btn-icon post-search-toggle${postSearchOpen ? ' on' : ''}"
-              data-act="post-search-toggle" title="搜索动态" aria-label="搜索动态"><span class="ico ico-search" aria-hidden="true"></span></button>`
+      + (inline ? '' : btn)
+      + `</div>`
       + `</div>`;
+  }
+
+  function momentsHtml() {
+    /* v6.0.3：PC 端回到 v5.1.1 的版式 —— 单列大卡、点赞 / 评论 / ⋯ 全内联在卡里，
+       图片按原比例铺开。移动端仍是两列瀑布流 + 点进详情页（小屏上一屏一条太浪费，
+       而且手指点卡片比点「⋯」更准）。两版共用同一份数据与同一套动作。 */
+    if (isDesk()) return momentsDeskHtml();
+    /* ── v6.0.1：详情页 ──────────────────────────────────────
+       走同一份 state.posts，所以详情里点赞 / 评论后的 render() 会自动把详情页
+       一起重绘（render 不早退，因为 postViewId 进了 DATA_SIG.moments）。
+       找不到 id（帖子被删了）就退回列表，不要停在一张空白页上。 */
+    const vid = Number(state.postViewId) || 0;
+    if (vid) {
+      const one = state.posts.find((x) => Number(x.id) === vid);
+      if (one) return postDetailHtml(one);
+      state.postViewId = 0;
+    }
+
+    const tags = allPostTags();
+    const postSearchOpen = !!state.postSearchOpen || !!state.postQuery.trim();
+
+    /* v6.0.2：页头去掉 —— 页签名已经是「动态」，再写一遍「动态 + 家人的每一刻」
+       只是占掉第一屏最上面那一条。留白的克制比一句口号更有分寸。 */
+    const pgHead = '';
+
+    /* ★ 外层这层 .post-tools 只有一个作用：保持既有测试与样式的锚点（它们是按
+       「动态页有一块 .post-tools 容器」写的）。视觉上它不产生任何盒子 ——
+       .post-tools 只声明了 gap，真正的排版在 .moments-body。 */
+    const tagChips = isWide() ? '' : postTagRowHtml(true);
+
     const q = state.postQuery.trim().toLowerCase();
     const all = state.posts;
     const list = all
@@ -2085,240 +2592,198 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         return hay.includes(q);
       });
 
-    const feed = list
-      .map((p) => {
-      const imgsHtml = p.images.length
-        ? `<div class="post-imgs n${Math.min(p.images.length, 9)}" data-gal="${esc(JSON.stringify(p.images))}">${p.images
-            .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`).join('')}</div>`
-        : '';
-      // v1.9.0：视频播放器（一条动态最多 3 段，服务端也会再校验一次）
-      const vidsHtml = videoPlayerHtml(p.videos, p.videoCovers);
-      const tagsHtml = p.tags.length
-        ? `<div class="post-tags">${p.tags.map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}</div>`
-        : '';
-      /* 评论 / 点赞 / 共创三块统一走共用函数（见上方 commentItemHtml 等）：
-         日历视图也要用同一份，绝不能再各写一遍 —— v4.6.0 需求 1 就是补这个洞。 */
-      // 仅自己可见的动态不显示「一起写」入口（服务端也会拒）
-      const canContrib = p.visibility === 'family' || p.mine;
+    const masonry = list.length
+      ? masonryHtml(list)
+      : `<div class="card empty"><span class="em">${q ? '<span class="ico ico-search" aria-hidden="true"></span>' : '<span class="ico ico-image" aria-hidden="true"></span>'}</span>${
+          q ? `没有匹配「${esc(state.postQuery.trim())}」的动态` : '还没有动态，发布第一条吧'}</div>`;
 
-      return `
-        <div class="card post">
-          <div class="post-head">
+    const searchRow = postSearchOpen ? `<div class="rec-search-row">${searchBarHtml({
+      act: 'post-query', clearAct: 'post-q-clear', preserve: 'post-q', id: 'post-q',
+      placeholder: '搜索动态：内容 / 标签 / 发布人 / 评论 / 一起写…', value: state.postQuery,
+    })}</div>` : '';
+
+    const hintRow = (state.postQuery.trim() || state.postTag)
+      ? `<div class="search-hint">找到 ${list.length} 条动态${state.postTag ? `（标签 #${esc(state.postTag)}）` : ''}${
+          all.length > list.length ? ` · 共 ${all.length} 条` : ''}</div>`
+      : '';
+
+    /* v6.0.2：＋ 挪到 #fab-layer（见 fabHtml）—— 它得脱离视图层，
+       否则页签切换的位移动画会把 position:fixed 的按钮当参照，圆会跟着整页滑走。 */
+    return `<div class="post-tools moments-body">${pgHead}${tagChips}${searchRow}${hintRow}${masonry}</div>`;
+  }
+
+  /* ═══ v6.0.3：PC 端动态（v5.1.1 版式）══════════════════════════
+
+     宽屏不需要「一屏扫四条」的密度 —— 卡片够宽，正文与图片本来就该完整铺开；
+     点赞 / 评论 / ⋯ 也就没必要再藏进一个详情页。所以桌面端直接回到 v6.0.1 之前：
+     一张卡从头读到尾，卡片之间是单列纵向。
+
+     ★ 数据与动作一个字都没变：卡芯是 postCardInnerHtml（与移动端详情页同一份），
+       标签筛选、搜索、草稿条、发帖入口也都在。切换只在「列表长什么样」。
+     ★ 搜索钮放在标签行最右（页面右上角），与待办、记录本同一位置。
+     ═══════════════════════════════════════════════════════════ */
+  function momentsDeskHtml() {
+    const tags = allPostTags();
+    const postSearchOpen = !!state.postSearchOpen || !!state.postQuery.trim();
+    const tagChips = isWide() ? '' : postTagRowHtml(true);
+
+    const q = state.postQuery.trim().toLowerCase();
+    const all = state.posts;
+    const list = all
+      .filter((p) => !state.postTag || p.tags.includes(state.postTag))
+      .filter((p) => {
+        if (!q) return true;
+        const hay = [p.content, p.tags.join(' '), p.ownerName,
+          p.comments.map((c) => c.content).join(' '),
+          (p.contributions || []).map((c) => c.content).join(' ')].join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+
+    const feed = list.length
+      ? list.map(postFullCardHtml).join('')
+      : `<div class="card empty"><span class="em">${q ? '<span class="ico ico-search" aria-hidden="true"></span>' : '<span class="ico ico-image" aria-hidden="true"></span>'}</span>${
+          q ? `没有匹配「${esc(state.postQuery.trim())}」的动态` : '还没有动态，发布第一条吧'}</div>`;
+
+    const searchRow = postSearchOpen ? `<div class="rec-search-row">${searchBarHtml({
+      act: 'post-query', clearAct: 'post-q-clear', preserve: 'post-q', id: 'post-q',
+      placeholder: '搜索动态：内容 / 标签 / 发布人 / 评论 / 一起写…', value: state.postQuery,
+    })}</div>` : '';
+
+    const hintRow = (state.postQuery.trim() || state.postTag)
+      ? `<div class="search-hint">找到 ${list.length} 条动态${state.postTag ? `（标签 #${esc(state.postTag)}）` : ''}${
+          all.length > list.length ? ` · 共 ${all.length} 条` : ''}</div>`
+      : '';
+
+    return `<div class="post-tools moments-body desk-feed">${tagChips}${searchRow}${hintRow}${feed}</div>`;
+  }
+
+  /* v6.8.2 需求 2：同一列的上下间距必须一致。
+     原来用 grid 横排，行高 = 这一行里最高那张卡，于是矮卡下面凭空多出一段空白，
+     看起来「左列紧、右列松」。改成 JS 分列：每列一个纵向 flex 容器，列内间距
+     恒为 gap，左右列各自独立，不再互相牵制。
+     ★ 分配规则仍是「按顺序轮流放」：最新一条在左上，第二条在右上，第三条回到左列
+       —— 读起来还是从左到右、从上到下（v6.8.0 需求 1 的口径不变）。
+     ★ 列数跟 CSS 断点同源（700px 起三列），jsdom 没有 matchMedia 时按手机两列。 */
+  function masonryCols() {
+    if (typeof window.matchMedia !== 'function') return 2;
+    return window.matchMedia('(min-width: 700px)').matches ? 3 : 2;
+  }
+  function masonryHtml(list) {
+    const n = masonryCols();
+    const cols = [];
+    for (let i = 0; i < n; i++) cols.push([]);
+    list.forEach((p, i) => cols[i % n].push(mCardHtml(p)));
+    return `<div class="masonry" data-cols="${n}">`
+      + cols.map((c) => `<div class="mcol">${c.join('')}</div>`).join('')
+      + `</div>`;
+  }
+
+  /** 瀑布流里的一张卡：有图就用第一张当封面（96px，与 demo 同高），无图则纯文字卡。 */
+  function mCardHtml(p) {
+    /* v6.8.0 需求 1：只有视频的动态也要有预览图 —— 拿服务端抽好的封面
+       （posts.video_covers）当卡片底图；老视频没有封面时才退回原来的播放面。
+       ★ 不能用 videoThumb(src) 猜图：没有侧车文件时 #t=0.1 会变成一次 404，
+         比「没有封面」更难看（videoPlayerHtml 那一节的注释写过）。 */
+    const v0 = (p.videos || []).length ? String(p.videos[0]) : '';
+    const vposter = v0 ? posterOf(v0, p.videoCovers) : '';
+    const cover = p.images.length
+      ? `<div class="mimg" style="background-image:url('${esc(assetUrl(p.images[0]))}')"></div>`
+      : (p.videos || []).length
+        ? `<div class="mimg mvid"${vposter ? ` style="background-image:url('${esc(assetUrl(vposter))}')"` : ''}><span class="mvid-play" aria-hidden="true">▶</span><span class="mvid-n">${p.videos.length} 段视频</span></div>`
+        : '';
+    const more = p.images.length > 1 ? `<span class="mimg-more">+${p.images.length - 1}</span>` : '';
+    /* 正文最多 3 行（CSS 裁切）；全文在详情页 */
+    const body = p.content
+      ? `<p class="mtext">${esc(p.content)}</p>`
+      : (!cover ? '<p class="mtext mtext-empty">（没有文字）</p>' : '');
+    const tagsHtml = p.tags.length
+      ? `<div class="mtags">${p.tags.slice(0, 3).map((t) => `<span>#${esc(t)}</span>`).join('')}</div>`
+      : '';
+    return `
+      <div class="mcard post${p.mine ? ' mine' : ''}" data-act="post-open" data-id="${p.id}"
+           role="button" tabindex="0" aria-label="查看 ${esc(p.ownerName)} 的动态">
+        ${cover}${more}
+        <div class="mbody">
+          <div class="mwho post-who">
             ${avatarHtml(p.ownerName)}
-            <div class="post-who">
-              <b>${esc(p.ownerName)}</b>${visBadgeHtml(p)}
-              <div class="when">发布于 ${esc(fmtTime(p.publishedAt || p.createdAt))}</div>
-            </div>
-            <!-- v4.23.0 需求 3：原来这里常驻「一起写 / 编辑 / 删除」三个按钮，
-                 现在统一收进下方右下角的「⋯」菜单，头部只留作者与时间。 -->
+            <b class="mname">${esc(p.ownerName)}</b>
+            <small class="when">${esc(fmtTime(p.publishedAt || p.createdAt))}</small>
           </div>
-          ${p.content ? `<div class="post-content">${esc(p.content)}</div>` : ''}
-          ${imgsHtml}
-          ${vidsHtml}
+          ${visBadgeHtml(p)}
+          ${body}
           ${tagsHtml}
-          ${contribsHtml(p)}
-          ${likeRowHtml(p)}
-          ${commentsBlockHtml(p)}
-          ${postFootHtml(p, canContrib)}
-        </div>`;
-    }).join('');
-
-    /* v2.0.0 需求 4：把「发帖 / 视图切换 / 搜索」三块合成一张工具卡。
-       v4.28.9 需求 6：搜索不再常驻 —— 它收进标签行最右的放大镜里（点开才出现）。 */
-    /* ★ 一律走 String(x || '')：草稿对象是会被替换的，少一个字段就整页白屏，
-       宁可显示成空也不要把渲染搞崩（渲染函数里不该出现「读某个字段必定存在」的假设）。 */
-    const draftText = String(state.compose.text || '');
-    const draftTags = String(state.compose.tags || '');
-    const draftCount = state.compose.images.length + state.compose.videos.length
-      + (draftText.trim() ? 1 : 0) + (draftTags.trim() ? 1 : 0);
-
-    /* v4.28.9 需求 6：发帖不再在页面里展开，改成「添加待办」那样的一次性表单弹窗。
-       ★ 这里只留入口按钮；草稿条数仍然挂在这个按钮上（有草稿的角标不能丢）。 */
-    const toolsCard = `
-      <div class="card feed-tools post-tools">
-        <div class="pt-row">
-          <div class="segmented seg-mini" data-act="post-view">
-            <button type="button" data-view="feed" class="${state.postView === 'feed' ? 'on' : ''}">动态流</button>
-            <button type="button" data-view="calendar" class="${state.postView === 'calendar' ? 'on' : ''}">按日历看</button>
+          <div class="mfoot">
+            <button type="button" class="mact${p.liked ? ' on' : ''}" data-act="like-toggle" data-target="post" data-id="${p.id}"
+                    title="${p.liked ? '取消赞' : '赞'}"><span class="mact-ico" aria-hidden="true">${p.liked ? '♥' : '♡'}</span>${p.likeCount || 0}</button>
+            <span class="mact"><span class="mact-ico" aria-hidden="true">◌</span>${p.comments.length}</span>
           </div>
-          <button type="button" class="btn-primary btn-sm pt-compose-btn" data-act="post-compose">
-            <span class="ico ico-post-new" aria-hidden="true"></span>动态${draftCount ? ` <span class="pt-draft">${draftCount}</span>` : ''}
-          </button>
         </div>
-        ${state.postView === 'feed' ? `
-          ${tagChips}
-          ${postSearchOpen ? `<div class="pt-row">
-            ${searchBarHtml({
-              act: 'post-query', clearAct: 'post-q-clear', preserve: 'post-q', id: 'post-q',
-              placeholder: '搜索动态：内容 / 标签 / 发布人 / 评论 / 一起写…', value: state.postQuery, grow: false,
-            })}
-          </div>` : ''}
-          ${state.postQuery.trim() || state.postTag
-            ? `<div class="search-hint">找到 ${list.length} 条动态${state.postTag ? `（标签 #${esc(state.postTag)}）` : ''}${
-              all.length > list.length ? ` · 共 ${all.length} 条` : ''}</div>`
-            : ''}`
-          /* 按日历看时不显示动态筛选标签栏 */
-          : ''}
       </div>`;
-
-    if (state.postView === 'calendar') {
-      return toolsCard + postCalendarHtml();
-    }
-
-    return toolsCard +
-      `${feed || `<div class="card empty"><span class="em">${q ? '<span class="ico ico-search" aria-hidden="true"></span>' : '🖼️'}</span>${
-        q ? `没有匹配「${esc(state.postQuery.trim())}」的动态` : '还没有动态，发布第一条吧'}</div>`}`;
   }
 
-  /* ── 动态日历（v1.9.0，需求 10）──────────────────────────
-     按日历看动态：每一格是一天，格子上显示当天发了几条（条数徽标）。
-     点某天 → 下面列出那天的动态，图片可点开大图、视频可直接播放。
+  /* ── 动态详情页（v6.0.1）───────────────────────────────
 
-     日期归属按**浏览器本地时区**算（与上面「3 小时前」这类时间显示同一套口径）：
-     服务端存的是 UTC，若直接取 ISO 前 10 位，晚上发的动态会被算到前一天去。 */
+     为什么是「页内一屏」而不是弹窗：
+       评论、点赞、共创这三块的既有实现都是「改完就 render()」（在线的输入框靠
+       captureInputs/restoreInputs 保住），弹窗内容不在 render 的重绘范围内，
+       于是会很尴尬地停在旧数据上（点了赞数字不动）。做成页内视图，
+       render() 重绘的就是它本身，数据永远同步。
 
-  function postsByDate() {
-    const map = new Map();
-    state.posts.forEach((p) => {
-      const k = dateKey(new Date(p.publishedAt || p.createdAt));
-      if (!map.has(k)) map.set(k, []);
-      map.get(k).push(p);
-    });
-    return map;
-  }
+     ★ 正文 / 图片 / 视频 / 标签 / 共创 / 点赞 / 评论 / ⋯ 菜单全部复用原有渲染函数，
+       一行逻辑都没重写 —— 这也保证了「功能不丢失」。 */
 
   /**
-   * v4.5.0 需求 4：日历里「那天写的共创」。
-   *
-   * 为什么要单独归一次日：共创有自己的创建时间，可能和原帖不是同一天
-   * （前天发帖、昨天补充）。旧版日历只按**原帖**的 createdAt 分组，
-   * 于是昨天那一格看起来「什么都没有」，共创内容在日历视图里彻底消失。
-   *
-   * ★ 只收「与原帖不同天」的共创：同一天的那条在原帖卡片里已经看得到，
-   *   再列一遍就是重复内容。跨天的这条会标注「补充了 X 的动态」，
-   *   既能在日历上被发现，也不会让人误以为是一篇新动态。
+   * 动态详情页。
+   * @param {object} p 那条动态
+   * @param {{act?:string,title?:string}} [back] 左上返回按钮的动作与标题。
+   *   v6.0.1：首页日历的「当天聚合」里点开动态时复用这一份，
+   *   只是把返回动作换成 home-post-close（回到那一天，而不是回到动态流）。
    */
-  function contribExtrasByDate() {
-    const map = new Map();
-    state.posts.forEach((p) => {
-      const postKey = dateKey(new Date(p.publishedAt || p.createdAt));
-      for (const c of (p.contributions || [])) {
-        const ck = dateKey(new Date(c.createdAt));
-        if (!ck || ck === postKey) continue;
-        if (!map.has(ck)) map.set(ck, []);
-        map.get(ck).push({ post: p, contrib: c, postKey });
-      }
-    });
-    return map;
-  }
-
-  function postCalendarHtml() {
-    const { y, m } = state.postCalCursor;
-    const byDate = postsByDate();
-    // v4.5.0 需求 4：徽标也要把「那天补充的共创」算进去，否则日历上依然看不见它
-    const extrasByDate = contribExtrasByDate();
-    const first = new Date(y, m, 1);
-    const startOffset = first.getDay();
-    const daysInMonth = new Date(y, m + 1, 0).getDate();
-    const sel = state.postCalDay || todayKey();
-    let monthTotal = 0;
-    const cells = [];
-
-    for (let i = 0; i < 42; i++) {
-      const dayNum = i - startOffset + 1;
-      const d = new Date(y, m, dayNum);
-      const key = dateKey(d);
-      const other = dayNum < 1 || dayNum > daysInMonth;
-      const nPost = (byDate.get(key) || []).length;
-      const nExtra = (extrasByDate.get(key) || []).length;
-      const n = nPost + nExtra;
-      if (!other) monthTotal += n;
-      const label = Lunar.dayLabel(d.getFullYear(), d.getMonth() + 1, d.getDate());
-      cells.push(
-        `<button type="button" class="cal-cell pcal${other ? ' other' : ''}${key === todayKey() ? ' today' : ''}${key === sel ? ' selected' : ''}" data-act="post-pick-date" data-date="${key}">` +
-        `<span class="d-num">${d.getDate()}</span>` +
-        `<span class="d-sub">${esc(label)}</span>` +
-        (n ? `<span class="pcount" title="当天 ${nPost} 条动态${nExtra ? `、${nExtra} 条共创` : ''}">${n}</span>` : '') +
-        '</button>',
-      );
-    }
-
-    const headLunar = Lunar.solar2lunar(y, m + 1, 15);
+  /* v6.0.3：卡片「内芯」（作者 / 正文 / 图片 / 视频 / 标签 / 共创 / 点赞 / 评论 / ⋯）
+     抽成一份 —— 移动端详情页、PC 端列表卡都套它，两边的点赞、评论、菜单才能是同一套
+     动作与同一套状态（state.postMenu / state.postOpen）。各写一份迟早走偏。 */
+  function postCardInnerHtml(p) {
+    const canContrib = p.visibility === 'family' || p.mine;
+    const imgsHtml = p.images.length
+      ? `<div class="post-imgs n${Math.min(p.images.length, 9)}" data-gal="${esc(JSON.stringify(p.images))}">${p.images
+          .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`).join('')}</div>`
+      : '';
+    const tagsHtml = p.tags.length
+      ? `<div class="post-tags">${p.tags.map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}</div>`
+      : '';
     return `
-      <div class="card">
-        <div class="cal-head">
-          <div class="cal-title">
-            <button type="button" class="cal-jump" data-act="post-cal-jump" title="点击跳转到指定年月日">${y}年${m + 1}月</button>
-            <span>${headLunar ? `${headLunar.ganzhi}年 · ${headLunar.zodiac}年` : ''}${monthTotal ? ` · 本月 ${monthTotal} 条` : ''}</span>
-          </div>
-          <div class="cal-nav">
-            <button type="button" class="icon-btn" data-act="post-cal-prev" title="上个月">‹</button>
-            <button type="button" class="btn-ghost btn-sm" data-act="post-cal-today">今天</button>
-            <button type="button" class="icon-btn" data-act="post-cal-next" title="下个月">›</button>
+        <div class="post-head">
+          ${avatarHtml(p.ownerName)}
+          <div class="post-who">
+            <b>${esc(p.ownerName)}</b>${visBadgeHtml(p)}
+            <div class="when">发布于 ${esc(fmtTime(p.publishedAt || p.createdAt))}</div>
           </div>
         </div>
-        <div class="cal-week">${WEEK_CN.map((w, i) => `<span class="${i === 0 ? 'wk' : ''}">${w}</span>`).join('')}</div>
-        <div class="cal-grid" data-cal="post">${cells.join('')}</div>
-        <div class="cal-tip">左右滑动可切换月份 · 数字是当天动态条数</div>
+        ${p.content ? `<div class="post-content">${esc(p.content)}</div>` : ''}
+        ${imgsHtml}
+        ${videoPlayerHtml(p.videos, p.videoCovers)}
+        ${tagsHtml}
+        ${contribsHtml(p)}
+        ${likeRowHtml(p)}
+        ${commentsBlockHtml(p)}
+        ${postFootHtml(p, canContrib)}`;
+  }
+
+  function postDetailHtml(p, back) {
+    const backAct = (back && back.act) || 'post-close';
+    const backTitle = (back && back.title) || '动态';
+    return `
+      <div class="detail-bar">
+        <button type="button" class="icon-btn detail-back" data-act="${backAct}" title="返回${esc(backTitle)}" aria-label="返回${esc(backTitle)}">‹</button>
+        <div class="detail-bar-t">${esc(backTitle)}</div>
+        <div class="detail-bar-r">${esc(fmtTime(p.publishedAt || p.createdAt))}</div>
       </div>
-      ${postDayListHtml()}`;
+      <div class="card post post-detail">${postCardInnerHtml(p)}</div>`;
   }
 
-  function postDayListHtml() {
-    const key = state.postCalDay || todayKey();
-    const list = postsByDate().get(key) || [];
-    // v4.5.0 需求 4：这一天别人补充的共创（原帖不是这天发的）
-    const extras = contribExtrasByDate().get(key) || [];
-    const [y, m, d] = key.split('-').map(Number);
-    const lunar = Lunar.solar2lunar(y, m, d);
-    /* v4.6.0 需求 1：日历里的当天动态必须和动态流**是同一份内容**。
-       旧版这里只画了正文 / 图片 / 视频，共创、评论、点赞全被漏掉 ——
-       按日期回看时会误以为「那天没人评论、也没人一起写」。
-       现在共用 contribsHtml / likeRowHtml / commentsBlockHtml，连评论框都一起带过来，
-       于是日历里也能直接点赞、回复、插表情，不用切回动态流。 */
-    return `
-      <div class="card day-panel">
-        <div class="day-panel-head">
-          <div class="day-date">
-            <b>${humanDate(key)} 星期${WEEK_CN[new Date(y, m - 1, d).getDay()]}</b>
-            <span class="lunar">${lunar ? `${lunar.monthName}${lunar.dayName}` : ''}</span>
-            <span class="badge date">${list.length} 条动态${extras.length ? ` · ${extras.length} 条共创` : ''}</span>
-          </div>
-        </div>
-        ${list.length
-          ? list.map((p) => `
-            <div class="cal-post">
-              <div class="cal-post-head">${avatarHtml(p.ownerName)}<b>${esc(p.ownerName)}</b>${visBadgeHtml(p)}<span class="c-time">${esc(fmtTime(p.publishedAt || p.createdAt))}</span></div>
-              ${p.content ? `<div class="post-content">${esc(p.content)}</div>` : ''}
-              ${p.images.length
-                ? `<div class="post-imgs n${Math.min(p.images.length, 9)}" data-gal="${esc(JSON.stringify(p.images))}">${p.images
-                    .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}">`).join('')}</div>`
-                : ''}
-              ${videoPlayerHtml(p.videos, p.videoCovers)}
-              ${p.tags.length ? `<div class="post-tags">${p.tags.map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}</div>` : ''}
-              ${contribsHtml(p)}
-              ${likeRowHtml(p)}
-              ${commentsBlockHtml(p)}
-              ${postFootHtml(p, p.visibility === 'family' || p.mine)}
-            </div>`).join('')
-          : (extras.length ? '' : '<div class="empty" style="padding:16px"><span class="em">🖼️</span>这一天还没有动态</div>')}
-        ${extras.length ? `
-          <div class="cal-contribs">
-            ${extras.map(({ post, contrib, postKey }) => `
-              <div class="cal-post cal-contrib">
-                <div class="cal-post-head">${avatarHtml(contrib.ownerName)}<b>${esc(contrib.ownerName)}</b>
-                  <span class="c-time">一起写 · ${esc(fmtTime(contrib.createdAt))}</span></div>
-                <div class="contrib-ref">✍️ 补充了 <b>${esc(post.ownerName)}</b> ${esc(humanDate(postKey))} 的动态${
-                  post.content ? `「${esc(post.content.slice(0, 20))}${post.content.length > 20 ? '…' : ''}」` : ''}</div>
-                ${contrib.content ? `<div class="post-content">${esc(contrib.content)}</div>` : ''}
-                ${(contrib.images || []).length
-                  ? `<div class="post-imgs n${Math.min(contrib.images.length, 9)}" data-gal="${esc(JSON.stringify(contrib.images))}">${contrib.images
-                      .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}">`).join('')}</div>`
-                  : ''}
-                ${videoPlayerHtml(contrib.videos || [], contrib.videoCovers)}
-              </div>`).join('')}
-          </div>` : ''}
-      </div>`;
+  /* v6.0.3：PC 端列表用的一整张卡（没有返回条、没有 post-detail 的详情样式）。 */
+  function postFullCardHtml(p) {
+    return `<div class="card post desk-post">${postCardInnerHtml(p)}</div>`;
   }
 
   /* ═══ 记录本 ═════════════════════════════════════════════ */
@@ -2338,61 +2803,263 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     });
   }
 
+  /* v6.0.3：分类行（分类胶囊 + 末尾固定的「归档」）—— 移动端与 PC 端共用一份，
+     否则「归档是分类不是页签」这条口径会在两处慢慢走偏。 */
+  function recChipsHtml() {
+    const archOn = !!state.recShowArchived;
+    return ['全部'].concat(recordCategories()).map((c) => {
+      const deletable = c !== '全部' && c !== '通用';
+      /* 归档视图里不点亮任何真实分类：两枚同时亮会让人以为筛选是「归档 ∩ 某个分类」 */
+      const on = !archOn && state.recCategory === c;
+      return `<button type="button" class="chip${on ? ' on' : ''}${deletable ? ' chip-del' : ''}"
+          data-act="rec-cat" data-cat="${esc(c)}"${deletable ? ' data-longpress="rec-cat"' : ''}
+          title="${deletable ? '点按筛选 · 长按删除该分类' : '点按筛选'}">${esc(c)}</button>`;
+    }).join('')
+      /* v6.0.2：归档固定排在分类行末尾 —— 它**不可改名、不可长按删除**：
+         没有 data-longpress，也没有 chip-del 类，长按它什么都不会发生。
+         要把某条记录放进来 / 拿出来，是长按那条记录（rec-archive），不是在分类上做手脚。 */
+      + `<button type="button" class="chip chip-arch${archOn ? ' on' : ''}" data-act="rec-arch-chip"
+          title="已归档的记录">归档</button>`;
+  }
+
+  /* v6.5.0：记录本分类行（分类胶囊 + 归档 + 放大镜）。PC 端并进顶栏。
+     v6.6.0 需求 7：手机 / 平板把放大镜**放进 chips 流**——分类占满整行，
+     放大镜跟在最后一行末尾（margin-left:auto 在本行内把它顶到右端）；
+     PC 顶栏仍走右端独立一列（那里 chips 是 nowrap 横向滚动，
+     放进去会被滚出视野）。 */
+  function recChipsRowHtml(inline) {
+    const searchOpen = !!state.recSearchOpen || !!state.recQuery.trim();
+    const btn = `<button type="button" class="btn-icon rec-search-toggle${searchOpen ? ' on' : ''}"
+                data-act="app-search" title="搜索记录本" aria-label="搜索记录本"><span class="ico ico-search" aria-hidden="true"></span></button>`;
+    return `
+      <div class="cats-wrap">
+        <div class="chips cats-row">${recChipsHtml()}${inline ? btn : ''}</div>
+        ${inline ? '' : btn}
+      </div>`;
+  }
+
+  /* v6.5.0：顶栏那一行该放什么（只认 PC）。当前页没有筛选语义（日历 / 记账 / 我的）
+     时返回空串 —— 那一行就只剩右边的「已同步 + 刷新」。 */
+  function topbarFilterHtml() {
+    if (!isWide()) return '';
+    if (state.tab === 'calendar') return todoToolsRowHtml();
+    if (state.tab === 'moments') return postTagRowHtml(false);
+    if (state.tab === 'records') return recordsLocked() ? '' : recChipsRowHtml(false);
+    return '';
+  }
+  let topbarFilterSig = null;
+  function paintTopbarFilters(force) {
+    const host = $('#topbar-filters');
+    if (!host) return;
+    const html = topbarFilterHtml();
+    if (!force && html === topbarFilterSig) return;
+    topbarFilterSig = html;
+    host.innerHTML = html;
+  }
+
   function recordsHtml() {
+    /* v6.0.3：PC 端回到 v5.1.1 —— 一记录一卡（正文摘要 + 缩略图 + 分类 / 附件 / 可见性），
+       点开是弹窗查看。移动端仍是紧凑行 + 页内一屏详情（小屏上一卡一条要滚两屏）。 */
+    if (isDesk()) return recordsDeskHtml();
+    /* ── v6.0.1：详情页（页内一屏，不再是弹窗）────────────────
+       查询口径与列表一致：只认当前已加载的 state.records。
+       记录被删 / 被归档到另一个页签时，退回列表，避免停在空白页。 */
+    if (recViewId != null) {
+      const one = state.records.find((x) => Number(x.id) === Number(recViewId));
+      if (one) return recDetailHtml(one);
+      recViewId = null;
+    }
+
+    /* v6.0.2：页头整块去掉 —— 大标题「记录本」与「重要的事，记在这里」是说明文案，
+       每一屏都读一遍就成了噪音（页签名本来就叫记录本）。
+       原来右上的「当前 / 归档」分段也不再是分段：归档变成分类行里的一枚固定分类，
+       与「全部 / 家庭 / 工作…」并排 —— 归档本来就是「一类记录」，不该另立一个维度。 */
+    const pgHead = '';
+
     if (recordsLocked()) {
-      return `
-        <div class="card card-pad lock-card">
+      /* 锁屏保留全部能力（输入密码 → 解锁），只换造型：
+         v6.8.0 去掉上方提示条与说明句，只留居中锁图标 + 密码框 + 解锁钮。
+         ★ #lock-pass 与 data-act="records-unlock" 是既有锚点，不能改名。 */
+      return pgHead + `
+        <div class="card lock-card">
           <div class="lock-icon"><span class="ico ico-vis-private" aria-hidden="true"></span></div>
-          <div class="lock-title">记录本已上锁</div>
-          <div class="lock-hint">这里保存着重要信息，输入访问密码后查看<br>（自定义访问密码或登录密码均可）</div>
+          <input type="password" id="lock-pass" maxlength="64" placeholder="访问密码 / 登录密码" autocomplete="off">
+          <button type="button" class="btn-primary" data-act="records-unlock">解锁</button>
+        </div>`;
+    }
+
+    const list = filteredRecords();
+    /* 分类可自定义：预设 + 历史用过的分类，末尾再给一个「＋」让用户输入新分类。
+       v1.6.0：分类条支持【长按删除】（手机上长按、电脑上右键）：点一下是筛选，
+       长按则把该分类下的记录移到「通用」并把这个分类删掉。
+       ★ v2.0.0 需求 5：去掉分类名右侧那个「×」——
+         它和「点一下 = 筛选」直接冲突，手指稍微偏一点就变成删分类。 */
+    const archOn = !!state.recShowArchived;
+    const cats = recChipsHtml();
+    const searchOpen = !!state.recSearchOpen || !!state.recQuery.trim();
+
+    const chipsRow = `
+      <div class="cats-wrap">
+        <div class="chips cats-row">${cats}<button type="button" class="btn-icon rec-search-toggle${searchOpen ? ' on' : ''}"
+                data-act="app-search" title="搜索记录本" aria-label="搜索记录本"><span class="ico ico-search" aria-hidden="true"></span></button></div>
+      </div>`;
+
+    const searchRow = searchOpen ? `<div class="rec-search-row">${searchBarHtml({
+      act: 'rec-query', clearAct: 'rec-q-clear', preserve: 'rec-q',
+      placeholder: '搜索标题 / 正文 / 附件名…', value: state.recQuery,
+    })}</div>` : '';
+
+    const listHtml = list.length
+      ? `<section class="card rec-list">${list.map(recRowHtml).join('')}</section>`
+      : `<div class="card empty"><span class="em">${state.recShowArchived ? '<span class="ico ico-file-archive" aria-hidden="true"></span>' : '<span class="ico ico-note" aria-hidden="true"></span>'}</span>${
+          state.recShowArchived ? '还没有归档的记录（长按记录即可归档）' : '还没有记录，把重要的信息存进来吧'}</div>`;
+
+    return pgHead + chipsRow + searchRow + listHtml;
+  }
+
+  /* ── 记录列表行（v6.0.1：demo 的 .li 紧凑行）───────────────
+     原来一条记录一张卡，卡里再摆正文摘要与勾选框缩略 —— 五条记录就要滚两屏。
+     现在一行一条：头像 + 标题 + 分类胶囊 + 一行元信息，点开才是全文。
+
+     ★ 能力映射（一样都没少，只是换了位置）：
+         · 正文摘要 / 勾选框  → 详情页（列表页本来也是只读的，不能勾）
+         · 进度（☑ 2/3）      → 元信息里以「已勾 x/y」呈现，一眼看出这条做完没有
+         · 附件 / 可见性 / 提醒 → 详情页
+         · 长按归档           → 原样保留（data-longpress="rec-archive"）
+         · 置顶                → 标题前的 ★ 与详情页的开关 */
+
+  /** v6.4.0 需求 6：正文字数（按非空白字符数，中文一字算一个）—— 列表页的「多少字」 */
+  function recWordCount(r) {
+    return String((r && r.content) || '').replace(/\s+/g, '').length;
+  }
+
+  /* v6.0.3：PC 端列表用的记录卡。v6.4.0 起与手机端同一口径 ——
+     列表只留「标题 + 一行元信息」，正文摘要与缩略图一律进详情页。
+     原来一条记录一张 134px 高的卡（标题 + 两行正文裁切 + 两列缩略图），
+     扫一屏只看到四五条；而「这条是不是我要找的」其实靠附件数 / 图片数 / 字数
+     这三枚小字就能判断，不需要把正文提前漏出来。 */
+  function recCardHtml(r) {
+    const imgs = (r.images || []).map(recImgSrc);
+    const atts = r.attachments || [];
+    const imgN = imgs.length + recContentImgs(r.content).length;
+    const words = recWordCount(r);
+    return `
+      <div class="card rec${r.archived ? ' archived' : ''}" data-act="rec-open" data-id="${r.id}"
+           data-longpress="rec-archive" title="点击查看 · 长按归档">
+        <div class="rec-head">
+          ${r.pinned ? '<span class="pin" title="已置顶">★</span>' : ''}
+          <div class="rec-title">${esc(r.title)}</div>
+          ${r.archived ? '<span class="badge arch">🗄️ 已归档</span>' : ''}
+        </div>
+        <div class="rec-foot">
+          <span class="badge cat">${esc(r.category)}</span>
+          ${atts.length ? `<span class="badge att-badge" title="${esc(atts.map((a) => a.name).join('、'))}"><span class="ico ico-paperclip" aria-hidden="true"></span>${atts.length} 个附件</span>` : ''}
+          ${imgN ? `<span class="badge" title="正文图片 + 图片附件"><span class="ico ico-image" aria-hidden="true"></span>${imgN} 张图片</span>` : ''}
+          ${words ? `<span class="badge" title="正文非空白字符数">${words} 字</span>` : ''}
+          ${visBadgeHtml(r, true)}
+          ${r.remind ? `<span class="badge rec-remind" title="到 ${esc(r.remindTime || '跟随系统')} 提醒我${r.remindedAt ? '（已提醒过）' : ''}">🔔 ${r.remindedAt ? '已提醒' : '待提醒'}</span>` : ''}
+          <span>${esc(r.ownerName)} · ${esc(fmtTime(r.updatedAt))}</span>
+        </div>
+      </div>`;
+  }
+
+  /* v6.0.3：PC 端记录本（v5.1.1 版式）。
+     ★ 不含「当前 / 已归档」分段 —— v6.0.2 起归档就是分类行里的一枚固定分类，
+       这一点不因屏幕变宽而改变。
+     ★ 搜索钮在分类行右端（页面右上角），与待办、动态同一位置。 */
+  function recordsDeskHtml() {
+    if (recordsLocked()) {
+      /* v6.8.0 需求 2：回到「只有一张居中解锁卡 + 锁图标」，去掉上方提示条与说明句 */
+      return `
+        <div class="card lock-card">
+          <div class="lock-icon"><span class="ico ico-vis-private" aria-hidden="true"></span></div>
           <input type="password" id="lock-pass" maxlength="64" placeholder="访问密码 / 登录密码" autocomplete="off">
           <button type="button" class="btn-primary" data-act="records-unlock">解锁</button>
         </div>`;
     }
     const list = filteredRecords();
-    /* 分类可自定义：预设 + 历史用过的分类，末尾再给一个「＋」让用户输入新分类。
-       v1.6.0：分类条支持【长按删除】（手机上长按、电脑上右键）：点一下是筛选，
-       长按则把该分类下的记录移到「通用」并把这个分类删掉。
-       ★ v2.0.0 需求 5：去掉分类名右侧那个「×」。
-         它和「点一下 = 筛选」直接冲突 —— 手指稍微偏一点就变成删分类，
-         而且看着像「这个分类可以有多个 / 能勾选」，误导性大于便利性。
-         删除入口只剩长按（手机）/ 右键（桌面），下面那行提示写清楚了。 */
-    const cats = ['全部'].concat(recordCategories()).map((c) => {
-      const deletable = c !== '全部' && c !== '通用';
-      return `<button type="button" class="chip${state.recCategory === c ? ' on' : ''}${deletable ? ' chip-del' : ''}"
-          data-act="rec-cat" data-cat="${esc(c)}"${deletable ? ' data-longpress="rec-cat"' : ''}
-          title="${deletable ? '点按筛选 · 长按删除该分类' : '点按筛选'}">${esc(c)}</button>`;
-    }).join('');
-
-    /* v4.28.9 需求 8：搜索从「常驻一行」收成分类行最右侧的放大镜。
-       「当前记录 / 已归档」搬到原来搜索框那一行，并且铺满整行（两个页签等分）；
-       分类下方那句「长按分类可删除…」整段删除 —— 长按是可发现性最低的手势，
-       写一段提示也无法让它变好懂，不如让页面清爽。 */
     const searchOpen = !!state.recSearchOpen || !!state.recQuery.trim();
+    const chipsRow = isWide() ? '' : recChipsRowHtml();
+    const searchRow = searchOpen ? `<div class="rec-search-row">${searchBarHtml({
+      act: 'rec-query', clearAct: 'rec-q-clear', preserve: 'rec-q',
+      placeholder: '搜索标题 / 正文 / 附件名…', value: state.recQuery,
+    })}</div>` : '';
+    const listHtml = list.length
+      ? `<div class="desk-rec">${list.map(recCardHtml).join('')}</div>`
+      : `<div class="card empty"><span class="em">${state.recShowArchived ? '<span class="ico ico-file-archive" aria-hidden="true"></span>' : '<span class="ico ico-note" aria-hidden="true"></span>'}</span>${
+          state.recShowArchived ? '还没有归档的记录（长按记录即可归档）' : '还没有记录，把重要的信息存进来吧'}</div>`;
+    /* v6.5.0：筛选行在 PC 端搬去顶栏了 —— 卡里只剩搜索框时它才值得存在，
+       否则会留下一条空白的卡片边。 */
+    const toolsBar = (chipsRow || searchRow)
+      ? `<div class="card card-pad rec-tools-desk">${chipsRow}${searchRow}</div>` : '';
+    return toolsBar + listHtml;
+  }
+
+  /** 正文里的勾选进度：{ done, total }；没有勾选行时 total = 0 */
+  function recCheckProgress(r) {
+    let done = 0, total = 0;
+    for (const line of String(r.content || '').split('\n')) {
+      if (/^☑ /.test(line)) { done++; total++; }
+      else if (/^☐ /.test(line)) total++;
+    }
+    return { done, total };
+  }
+
+  function recRowHtml(r) {
+    const atts = r.attachments || [];
+    const imgs = (r.images || []).length + recContentImgs(r.content).length;
+    const words = recWordCount(r);
+    const prog = recCheckProgress(r);
+    const meta = [
+      esc(r.ownerName),
+      `更新于 ${esc(fmtTime(r.updatedAt))}`,
+      prog.total ? `已勾 ${prog.done}/${prog.total}` : '',
+      atts.length ? `${atts.length} 个附件` : '',
+      imgs ? `${imgs} 张图片` : '',
+      words ? `${words} 字` : '',
+    ].filter(Boolean).join(' · ');
     return `
-      <div class="card card-pad">
-        <div class="list-tools rec-tools-row">
-          <div class="segmented seg-wrap arch-switch" data-act="rec-arch-view">
-            <button type="button" data-arch="0" class="${state.recShowArchived ? '' : 'on'}">当前记录</button>
-            <button type="button" data-arch="1" class="${state.recShowArchived ? 'on' : ''}">已归档</button>
-          </div>
-          <button type="button" class="btn-primary btn-sm" data-act="rec-new"><span class="ico ico-rec-new" aria-hidden="true"></span>记录</button>
+      <div class="li rec${r.archived ? ' archived' : ''}" data-act="rec-open" data-id="${r.id}"
+           data-longpress="rec-archive" role="button" tabindex="0" title="点击查看 · 长按归档">
+        <div class="rec-who">
+          ${avatarHtml(r.ownerName)}
+          <span class="pill">${esc(r.category)}</span>
         </div>
-        <div class="cats-wrap">
-          <div class="chips cats-row">
-            ${cats}
-          </div>
-          <button type="button" class="btn-icon rec-search-toggle${searchOpen ? ' on' : ''}"
-                  data-act="rec-search-toggle" title="搜索记录本" aria-label="搜索记录本"><span class="ico ico-search" aria-hidden="true"></span></button>
+        <div class="li-b">
+          <b>
+            ${r.pinned ? '<span class="pin" title="已置顶">★</span>' : ''}${esc(r.title)}
+            ${visBadgeHtml(r, true)}
+            ${r.archived ? '<span class="badge arch">🗄️ 已归档</span>' : ''}
+          </b>
+          <small>${meta}</small>
+          ${prog.total ? `<span class="rec-prog" data-done="${prog.done}" data-total="${prog.total}" aria-label="勾选进度 ${prog.done}/${prog.total}"><i style="width:${Math.round((prog.done / prog.total) * 100)}%"></i></span>` : ''}
         </div>
-        ${searchOpen ? `<div class="rec-search-row">${searchBarHtml({
-          act: 'rec-query', clearAct: 'rec-q-clear', preserve: 'rec-q',
-          placeholder: '搜索标题 / 正文 / 附件名…', value: state.recQuery,
-        })}</div>` : ''}
+        <span class="li-go" aria-hidden="true">›</span>
+      </div>`;
+  }
+
+  /* ── 记录详情页（v6.0.1：从弹窗改为页内一屏）──────────────
+     为什么改：记录正文经常很长（清单、证件号码、地址），弹窗在小屏上只有半屏高，
+     读起来要在一个小窗口里滚。整页读才是「查看」该有的样子。
+
+     ★ 结构与类名沿用 .rec-view / .rec-view-atts / .rec-check，只把「容器」从
+       #modal-layer 换成了 #view-records —— 正文渲染、勾选、灯箱图组、附件下载
+       全部原样可用，编辑表单仍然是弹窗（那里适合弹窗：填完就关）。 */
+
+  function recDetailHtml(r) {
+    return `
+      <div class="detail-bar">
+        <button type="button" class="icon-btn detail-back" data-act="rec-close" title="返回记录本" aria-label="返回记录本">‹</button>
+        <div class="detail-bar-t">${esc(r.title || '记录')}</div>
+        <div class="detail-bar-r">${esc(fmtTime(r.updatedAt))}</div>
       </div>
-      ${list.length ? list.map(recordHtml).join('')
-        : `<div class="card empty"><span class="em">${state.recShowArchived ? '🗄️' : '📌'}</span>${
-            state.recShowArchived ? '还没有归档的记录（长按记录卡片即可归档）' : '还没有记录，把重要的信息存进来吧'}</div>`}`;
+      <div class="rec-view-holder">${recViewBodyHtml(r)}</div>
+      <div class="detail-acts">
+        <button type="button" class="btn-ghost btn-sm" data-act="rec-pin-toggle" data-id="${r.id}"
+                title="${r.pinned ? '取消置顶后回到正常时间顺序' : '置顶后固定排在列表最前面'}">${r.pinned ? '★ 已置顶' : '☆ 置顶'}</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn-primary" data-act="rec-edit" data-id="${r.id}">编辑</button>
+      </div>`;
   }
 
   /** 记录正文渲染：☐ / ☑ 开头的行渲染为待办样式勾选框，可点击切换；其余按普通文本行 */
@@ -2618,47 +3285,6 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
    * 改成**左侧「正文图片」缩略图（最多 2 张）、右侧「图片附件」缩略图（最多 2 张）**，
    * 溢出的张数用「+N」提示；各自成一组，点开灯箱可整组翻看。
    */
-  function recordHtml(r) {
-    const imgs = (r.images || []).map(recImgSrc);
-    const atts = r.attachments || [];
-    const bodyImgs = recContentImgs(r.content);
-    /** 一组缩略图：最多 2 张 + 「+N」。空组返回空串（不占位）。 */
-    const thumbGroup = (list, label, cls) => {
-      if (!list.length) return '';
-      const shown = list.slice(0, 2);
-      return `<div class="rec-thumbs ${cls || ''}" data-gal="${esc(JSON.stringify(list))}" title="${esc(label)}">`
-        + shown.map((src) =>
-          `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`).join('')
-        + (list.length > 2 ? `<span class="rec-thumb-more">+${list.length - 2}</span>` : '')
-        + '</div>';
-    };
-    const thumbsCols = (bodyImgs.length || imgs.length)
-      ? `<div class="rec-thumbs-cols">${thumbGroup(bodyImgs, '正文图片')}${thumbGroup(imgs, '图片附件', 'rec-thumbs-att')}</div>`
-      : '';
-    // 列表正文不再内联渲染图片（noImg），只留文字与勾选行
-    const body = recContentHtml(r, { readOnly: true, noImg: true });
-    return `
-      <div class="card rec${r.archived ? ' archived' : ''}" data-act="rec-open" data-id="${r.id}"
-           data-longpress="rec-archive" title="点击查看 · 长按归档">
-        <div class="rec-head">
-          ${r.pinned ? '<span class="pin" title="已置顶">★</span>' : ''}
-          <div class="rec-title">${esc(r.title)}</div>
-          ${r.archived ? '<span class="badge arch">🗄️ 已归档</span>' : ''}
-        </div>
-        <div class="rec-main">
-          <div class="rec-clip">${body || '<div class="rec-body rec-empty">（无正文）</div>'}</div>
-          ${thumbsCols}
-        </div>
-        <div class="rec-foot">
-          <span class="badge cat">${esc(r.category)}</span>
-          ${atts.length ? `<span class="badge att-badge" title="${esc(atts.map((a) => a.name).join('、'))}"><span class="ico ico-paperclip" aria-hidden="true"></span>${atts.length} 个附件</span>` : ''}
-          ${visBadgeHtml(r)}
-          ${r.remind ? `<span class="badge rec-remind" title="到 ${esc(r.remindTime || '跟随系统')} 提醒我${r.remindedAt ? '（已提醒过）' : ''}">🔔 ${r.remindedAt ? '已提醒' : '待提醒'}</span>` : ''}
-          <span>${esc(r.ownerName)} · ${esc(fmtTime(r.updatedAt))}</span>
-        </div>
-      </div>`;
-  }
-
   /* ── 记录本：只读查看页 ─────────────────────────────────
      点条目先看，改内容要点「编辑」——避免在列表上一点就进编辑态，
      手滑改了家里的重要信息还不知道。正文里的勾选项保持可点（那是既有能力）。 */
@@ -2697,49 +3323,76 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>`;
   }
 
+  /* v6.0.1：点记录 → 进入页内详情（原来是一个弹窗）。
+     打开前把列表的滚动位置记下来，返回时原地还原 —— 翻到第 30 条点进去再回来，
+     不该又回到顶部。 */
   function openRecordView(recId) {
-    const r = state.records.find((x) => x.id === recId);
+    const r = state.records.find((x) => Number(x.id) === Number(recId));
     if (!r) return;
+    /* v6.0.3：PC 端回到弹窗（宽屏下弹窗已经够宽够高，不必整页接管；
+       而且 PC 端列表是卡片，点开一个浮层更像「看一眼就走」）。 */
+    if (isDesk()) { openRecModal(r); return; }
+    const sc = $('#main');
+    if (sc) state.recScroll = sc.scrollTop;
+    recViewId = Number(r.id);
+    render();
+    if (sc) sc.scrollTop = 0;
+  }
+
+  /* v6.0.3：PC 端的记录查看弹窗。与移动端的页内详情共用 recViewBodyHtml，
+     所以正文、勾选、灯箱图组、附件下载全都是同一套。
+     ★ recModalId 与 recViewId 分开：后者还牵动「首页聚合 / 返回栈 / FAB 显隐」几处，
+       拿它兼职会让移动端那套逻辑误以为「进详情页了」。 */
+  let recModalId = null;
+  function openRecModal(r) {
+    recModalId = Number(r.id);
     openModal({
       title: r.title || '记录',
       body: `<div class="rec-view-holder">${recViewBodyHtml(r)}</div>`,
       foot: `
         <button type="button" class="btn-ghost" data-act="modal-close">关闭</button>
         <div class="spacer"></div>
-        <!-- v4.28.10 需求 3：表单里的「置顶」勾选框删掉了（那里每新建一条都要看一眼，
-             而置顶是偶尔才做一次的事）。开关挪到查看页 —— 打开记录、看清楚了再决定要不要置顶，
-             比在新建表单里盲勾更合理，能力也没有丢。 -->
         <button type="button" class="btn-ghost btn-sm" data-act="rec-pin-toggle" data-id="${r.id}"
                 title="${r.pinned ? '取消置顶后回到正常时间顺序' : '置顶后固定排在列表最前面'}">${r.pinned ? '★ 已置顶' : '☆ 置顶'}</button>
         <button type="button" class="btn-primary" data-act="rec-edit" data-id="${r.id}">编辑</button>`,
     });
-    recViewId = r.id;            // 必须放在 openModal 之后：它内部会先 closeModal 把这里清空
+  }
+
+  function closeRecordView() {
+    recViewId = null;
+    render();
+    const sc = $('#main');
+    if (sc) sc.scrollTop = Number(state.recScroll) || 0;
   }
 
   /** 查看页里的勾选项被点后，重新渲染查看页正文（数据已由服务端确认） */
   function recRefreshView() {
-    if (recViewId == null) return;
+    const cur = recViewId != null ? recViewId : recModalId;
+    if (cur == null) return;
+    const r = state.records.find((x) => Number(x.id) === Number(cur));
+    if (!r) return;
+    /* v6.0.1：详情页是页内视图，render() 已经把它重绘过了；
+       这里再刷一遍 holder 是为了兼容「还有别处把 .rec-view 画在弹窗里」的情况。 */
     const holder = $('#modal-layer .rec-view-holder');
-    const r = state.records.find((x) => x.id === recViewId);
-    if (holder && r) holder.innerHTML = recViewBodyHtml(r);
+    if (holder) holder.innerHTML = recViewBodyHtml(r);
   }
 
   /**
    * 长按删除分类（v1.6.0）。
    * 分类不是独立的一张表，它只是记录上的一个取值，所以「删除分类」= 把该分类下的
-   * 记录改到「通用」+ 把分类名记进隐藏名单；**记录本身不会被删除**，这一点必须让用户知道。
+   * 记录移进「归档」+ 把分类名记进隐藏名单；**记录本身不会被删除**，这一点必须让用户知道。
    */
   async function deleteRecordCategory(cat) {
     const name = String(cat || '').trim();
     if (!name || name === '全部') return;
     if (name === '通用') { toast('「通用」是默认分类，不能删除', 'err'); return; }
-    if (!window.confirm(`删除分类「${name}」？\n\n该分类下的记录会移到「通用」，记录本身不会被删除。`)) return;
+    if (!window.confirm(`删除分类「${name}」？\n\n该分类下的记录会移到「归档」，记录本身不会被删除，随时可以在「归档」里翻出来。`)) return;
     try {
       const out = await api('/api/records/category/delete', { method: 'POST', body: { name } });
       if (Array.isArray(out.hiddenCategories)) state.recHidden = out.hiddenCategories;
       if (state.recCategory === name) state.recCategory = '全部';
       await refreshRecords();
-      toast(`已删除分类「${name}」${out.moved ? `，${out.moved} 条记录已移到「通用」` : ''}`, 'ok');
+      toast(`已删除分类「${name}」${out.moved ? `，${out.moved} 条记录已移到「归档」` : ''}`, 'ok');
     } catch (err) { toast(err.message || '删除分类失败', 'err'); }
   }
 
@@ -2758,38 +3411,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        前端自己再猜一遍必然会和服务端算出两个结果。
      ═════════════════════════════════════════════════════════ */
 
-  /* v4.12.0 需求 3：日历并入「统计」 —— 顶部分段只剩 记账 / 明细 / 统计 / 设置，
-     日历是统计里的第二个子视图（与待办页「待办列表 / 日历」同一种交互）。 */
-  const BILL_VIEWS = [['chat', '<span class="ico ico-bill-chat" aria-hidden="true"></span>记账'], ['list', '<span class="ico ico-bill-list" aria-hidden="true"></span>明细'], ['stats', '<span class="ico ico-bill-stats" aria-hidden="true"></span>统计']];
   /* ★ v2.0.2 只记支出：收入相关的页签、分类列、示例句全部下线。
      历史收入数据保留在库里（服务端 list 已强制只返回 expense），界面上不再有任何入口。 */
   const BILL_KIND_CN = { expense: '支出' };
 
-  /**
-   * v5.0.8：记账三视图的唯一切换入口。
-   * 原来这段逻辑写在事件委托的 case 里，滑动手势没法复用 ——
-   * 两处各写一份，迟早在「切到统计要不要先拉数据」上分叉。
-   * @param {'chat'|'list'|'stats'} view
-   */
-  async function setBillView(view) {
-    /* v4.12.0：'cal' 已并入统计 —— 老状态（localStorage 里存着 billView='cal' 的人）
-       进来必须落到「统计 → 日历查看」，否则看到的是一张空白筛选页。
-       v5.0.8 收口到本函数：点击与滑动都走这里，重定向只写一份。 */
-    const legacyCal = view === 'cal';
-    let v = legacyCal ? 'stats' : view;
-    if (!['chat', 'list', 'stats'].includes(v)) v = 'chat';
-    state.billView = v;
-    if (legacyCal) state.billStatsView = 'calendar';
-    if (v === 'list' && !state.billListLoaded) await refreshBillList();
-    if (v === 'stats') {
-      if (!state.billStatsLoaded) await refreshBills();
-      if (state.billStatsView === 'calendar' && state.billCalLoaded !== currentBillCalKey()) {
-        await refreshBillCalendar();
-      }
-    }
-    render();
-  }
-
+  /* v6.0.2：记账页的「记账 / 明细 / 统计」分段整条下线。
+     · 明细 → 点本月支出金额升起的「本月明细」抽屉（billSheetHtml）；
+     · 统计 → 并进本月支出卡（全家 / 我的 + 分类 top5）；
+     · 老的 billView 状态一概不再读 —— 升级后进来就是这一屏，不会有「停在空页」的老毛病。 */
   /** v4.0.0 需求 2：快捷短语的出厂例句（用户没自定义过 / 清空后用它兜底）。
       与服务端 bills.DEFAULT_QUICKS 保持一致 —— 服务端是「我的短语」的唯一数据源。 */
   const DEFAULT_BILL_QUICKS = ['今天买菜 30 元', '昨天打车 26', '这个月房租 3500', '充话费 100'];
@@ -2820,36 +3449,25 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   function billsHtml() {
     if (!state.me) return '';
-    /* ★ v4.15.0 需求 2：记账页不再有「⚙️ 设置」页签 ——
-       账单推送 / AI 参数 / 分类预算 全部并入「我的」，记账页只留
-       「记账 / 明细 / 统计」三个高频视图。
-       老状态（state.billView === 'settings'）在这里兜一次，避免升级后进来是空白页。 */
-    if (state.billView === 'settings') state.billView = 'chat';
-    const views = BILL_VIEWS;
-    const seg = `<div class="segmented seg-wrap bill-views" data-act="bill-view">
-        ${views.map(([k, label]) =>
-          `<button type="button" data-view="${k}" class="${state.billView === k ? 'on' : ''}">${label}</button>`).join('')}
-      </div>`;
-    // OCR 额度预警：不到预警线不打扰，到了就在页顶常驻一行
     const q = (state.billMeta && state.billMeta.quota) || null;
+    // OCR 额度预警：不到预警线不打扰，到了就在页顶常驻一行
     const warn = q && q.warn
       ? `<div class="card card-pad bill-warn">本月已用 AI <b>${q.used}/${q.limit}</b> 次，快到上限了。达到上限后将自动转为手动录入（文字记账不受影响）。</div>`
       : (q && q.exhausted
         ? `<div class="card card-pad bill-warn">本月已用 AI 次数已达上限（${q.limit} 次），AI 识别已自动停用，下个月 1 号自动恢复。现在仍可以正常文字记账。</div>`
         : '');
 
-    /* v4.1.0 需求 1：识别草稿箱 —— 列表页与聊天页都挂在顶部，空闲时进来继续处理 */
+    /* v4.1.0 需求 1：识别草稿箱 —— 挂在聊天页顶部，空闲时进来继续处理 */
     const drafts = state.billDrafts.length ? billDraftsHtml() : '';
     /* v4.9.0 需求 1：微信草稿箱 —— 微信端「存草稿」落库的账，回网页端改好再提交 */
     const sdrafts = state.billServerDrafts.length ? billServerDraftsHtml() : '';
-    /* v4.3.2 需求 1：疑似重复入账的提示 —— 四个视图都挂在最上面（记完账人可能正在任意一屏） */
+    /* v4.3.2 需求 1：疑似重复入账的提示 —— 记完账人可能就在这一屏，得挂在最上面 */
     const dup = billDupNoticeHtml();
+    /* v6.0.2：明细抽屉（点本月支出金额升起）。没升起来时这里什么都不画，零成本。 */
+    const sheet = state.billSheetOpen ? billSheetHtml() : '';
 
-    if (state.billView === 'list') return seg + warn + dup + sdrafts + drafts + billListHtml();
-    if (state.billView === 'stats') return seg + warn + dup + billStatsHtml();
-    return seg + warn + dup + sdrafts + drafts + billChatHtml();
+    return billStatCardHtml() + warn + dup + sdrafts + drafts + billChatHtml() + sheet;
   }
-
   /* ── v4.1.0 需求 1：识别草稿箱 ──────────────────────────
      OCR 识别结果可以不当场入账，一键整批存进浏览器本地（localStorage 持久，
      跨天不清 —— 「空闲时再处理」的前提是它得还在）。每条都能打开改好再入账，
@@ -2900,7 +3518,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     }).join('');
     return `
       <div class="card card-pad bill-dup">
-        <div class="sec-head"><span class="sec-ico">⚠️</span>
+        <div class="sec-head"><span class="sec-ico sec-ico-svg" aria-hidden="true"><span class="ico ico-info" aria-hidden="true"></span></span>
           <span class="sec-title">可能存在重复入账</span>
           <span class="sec-note">账已经记上了，确认一下更放心</span></div>
         ${rows}
@@ -2923,7 +3541,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>`).join('');
     return `
       <div class="card card-pad bill-drafts">
-        <div class="sec-head"><span class="sec-ico">📝</span>
+        <div class="sec-head"><span class="sec-ico sec-ico-svg" aria-hidden="true"><span class="ico ico-note" aria-hidden="true"></span></span>
           <span class="sec-title">识别草稿箱（${state.billDrafts.length}）</span>
           <span class="sec-note">识别结果暂存的账，改好一笔入一笔</span></div>
         ${rows}
@@ -2980,6 +3598,116 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   /* ── 聊天式记账 ───────────────────────────────────────── */
 
+  /* ── v6.5.0：记账引导语改成「内置 100 句 · 每次打开随机一句」 ──────────
+     原来那是一整句功能说明（怎么说话、下面那排是什么、还能直接打字），
+     每次进页面都读一遍就成了噪音。这里换成一句跟记账/消费有关的短句，
+     位置与作用不变（空聊天记录时的第一条系统气泡）。
+     ★ 随机只在**加载时取一次**（模块级常量），不放在渲染里 —— 否则每敲一个字、
+       每来一次 render 就会换一句，屏幕上的字一直在跳。 */
+  const BILL_GUIDE_LINES = [
+    '记账不是为了省钱，是为了知道钱去哪了。',
+    '一杯奶茶十五块，一个月就是四百五。',
+    '买菜的钱最容易被忘，顺手记一下。',
+    '外卖点三次，够买一天的菜。',
+    '花得明白，才省得安心。',
+    '今天这笔是必须花的，还是想要花的？',
+    '月底不慌，是因为每天都记。',
+    '记一笔只要三秒，月底省三小时。',
+    '钱花在家人身上，值。',
+    '少一次冲动，多一顿好饭。',
+    '账单里藏着生活习惯。',
+    '有些开销不大，但月月都有。',
+    '记下来，才知道哪笔可以省。',
+    '每天记一笔，像刷牙一样自然。',
+    '花钱前想一秒，记账后看一眼。',
+    '水电房租跑不掉，先记上。',
+    '今天的菜价，明天的回忆。',
+    '别把「忘了记」变成「不知道」。',
+    '消费是选择，记账是复盘。',
+    '一笔一笔攒出来的，是底气。',
+    '这个月超了，下个月收回来。',
+    '先把固定的记上，剩下的随心。',
+    '早上咖啡，晚上记账。',
+    '网购一时爽，对账心发慌。',
+    '记得住的是快乐，记不住的是账单。',
+    '花小钱不心疼，花大钱要有数。',
+    '钱是家人一起花的，账一起看。',
+    '记一笔，给未来的自己留个凭据。',
+    '收入有限，日子可以有味道。',
+    '本月花了多少，心里要有个数。',
+    '谁花的、花在哪，写清楚。',
+    '今天省下的，是明天想去的地方。',
+    '记账不评判对错，只记录事实。',
+    '一个月三十天，三十笔小账。',
+    '买之前问自己：会用几次？',
+    '有些钱花了不后悔，有些花了就忘。',
+    '数字不骗人，人对数字的记忆会。',
+    '花出去的每一块，都有去处。',
+    '月底翻一翻，像看一部生活记录。',
+    '记账让「差不多」变成「刚刚好」。',
+    '这一笔是给孩子的，记清楚。',
+    '餐馆一顿，家里三顿。',
+    '攒钱不难，难的是知道花在哪。',
+    '账单是家庭的一面镜子。',
+    '今天花了多少，睡前一记。',
+    '花钱有节奏，记账有回音。',
+    '不追求抠门，只追求清楚。',
+    '电费涨了，是开空调开多了。',
+    '记账之后，买菜都会比价了。',
+    '一次记完，不用回忆三天。',
+    '早餐钱少，但也是钱。',
+    '记账不是记账，是给生活留痕。',
+    '人情往来也是开销，别漏。',
+    '用今天的记录，改明天的习惯。',
+    '钱花得值，账记得清。',
+    '每月固定那几笔，列在一张纸上。',
+    '花了就记，别等想起。',
+    '一家人的账，一张表。',
+    '记账让花钱变得有分寸。',
+    '今天少喝一杯，明天多一份从容。',
+    '记清楚，就不焦虑。',
+    '大额支出先商量，再记上。',
+    '生活是花出来的，也是算出来的。',
+    '翻开账单，能看见自己的口味。',
+    '一笔外卖二十，一天两笔四十。',
+    '钱不够花，多半是零碎花掉的。',
+    '记账是给钱包的体检。',
+    '会记的人，也会花。',
+    '这个月的菜钱，比上个月多了。',
+    '把「随手」记下来，就不随手了。',
+    '花钱要痛快，记账要认真。',
+    '月初规划，月末复盘。',
+    '每一笔都写清楚，别只写数字。',
+    '账清了，心就清了。',
+    '记账是给未来的自己省麻烦。',
+    '有些支出重复了，自己都没发现。',
+    '孩子的学费、家里的米，都不能忘。',
+    '记下来，才知道钱够不够用。',
+    '少买一个包，多一次全家出游。',
+    '花自己的钱，也要记得明白。',
+    '今天记三笔，比月底补三十笔轻松。',
+    '记账的第一天，往往最有用。',
+    '数字是冷冰冰的，背后是热腾腾的日子。',
+    '每月留一点余量，遇事不慌。',
+    '消费前比较三家，记账后明白一截。',
+    '钱在流动，账在停留。',
+    '记账像存钱，存的是清醒。',
+    '这一笔花得开心，也记上。',
+    '别因为钱少就不记。',
+    '家里的钱，一人记，全家看。',
+    '记账之后，冲动会慢半拍。',
+    '花得清楚，就不怕对账。',
+    '每日一记，月末不慌。',
+    '生活成本在涨，账要跟着走。',
+    '记账让人更懂自己的欲望。',
+    '把钱花在能长久的地方。',
+    '账单上的小数字，才是大问题的线索。',
+    '今天想买的东西，明天再决定。',
+    '记账不是为了限制，是为了自由。',
+    '花完了才知道，记了就不会忘。',
+  ];
+  const BILL_GUIDE_LINE = BILL_GUIDE_LINES[Math.floor(Math.random() * BILL_GUIDE_LINES.length)];
+
   function billChatHtml() {
     const m = state.billMeta || {};
     const q = m.quota || null;
@@ -2999,8 +3727,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <div class="bubble ${c.role === 'system' ? 'sys' : 'me'}" data-key="chat-${esc(c.id)}">
             <div class="bubble-text">${esc(c.text)}</div>
           </div>`).join('')
-      : `<div class="bubble sys"><div class="bubble-text">说一句话就能记账，比如：<br>
-           「今天买菜 30 元」「昨天打车 26」「这个月房租 3500」「充话费 100」</div></div>`;
+      : `<div class="bubble sys"><div class="bubble-text">${esc(BILL_GUIDE_LINE)}</div></div>`;
 
     /* v4.0.0 需求 2：快捷短语是「我的」—— 服务端按人存，可在弹窗里增删 */
     const quick = (state.billQuick && state.billQuick.length) ? state.billQuick : DEFAULT_BILL_QUICKS;
@@ -3013,10 +3740,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <button type="button" class="chip chip-edit" data-act="bill-quick-edit" title="自定义快捷短语" aria-label="自定义快捷短语"><span class="ico ico-edit" aria-hidden="true"></span></button>
         </div>
         <div class="bill-input-row">
+          <!-- v6.5.0：未配置时不再 disabled —— 点一下给句准话，比一个按不动的灰按钮有用 -->
           <button type="button" class="bill-ocr-btn${ocrOn ? '' : ' off'}" data-act="bill-ocr"
-            ${ocrOn && !state.billOcrBusy ? '' : 'disabled'} title="${ocrOn
-              ? '上传账单截图自动识别' : '图片识别不可用 ' + esc(ocrHint)}" aria-busy="${state.billOcrBusy ? 'true' : 'false'}">${state.billOcrBusy ? '<span class="ico ico-scanning ico-ocr-scan" aria-hidden="true"></span>' : '<span class="ico ico-camera" aria-hidden="true"></span>'}</button>
-          <input type="text" class="bill-input" placeholder="说一句话，例如：今天买菜 30 元"
+            ${state.billOcrBusy ? 'disabled' : ''} title="${ocrOn
+              ? '上传账单截图自动识别' : '未配置AI识别' + esc(ocrHint)}" aria-busy="${state.billOcrBusy ? 'true' : 'false'}">${state.billOcrBusy ? '<span class="ico ico-scanning ico-ocr-scan" aria-hidden="true"></span>' : '<span class="ico ico-camera" aria-hidden="true"></span>'}</button>
+          <input type="text" class="bill-input" placeholder="例如：今天买菜 30 元"
                  data-preserve="bill-text" data-act="bill-text" maxlength="200">
           <button type="button" class="btn-primary btn-sm" data-act="bill-send" ${state.billSending ? 'disabled' : ''}>${state.billSending ? '…' : '发送'}</button>
         </div>
@@ -3028,7 +3756,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     aiOff
       ? 'AI 功能已停用（管理员可在「我的 → AI 参数设置」里开启）· 一句话记账是本地解析，不受影响'
       : (!m.ocrConfigured
-        ? '本月已用 AI 次数：0 · token：0（截图识别未配置：管理员在「我的 → AI 参数设置」里填接口地址、API Key 和模型 ID）'
+        ? '本月已用 AI 次数：0 · token：0'
         : (q && q.exhausted
           ? `本月已用 AI 次数：${q.used || 0} · token：${q.tokens || 0}（已达上限 ${q.limit} 次，截图识别转为手动录入，下月 1 号自动清零）`
           : `本月已用 AI 次数：${(q && q.used) || 0} · token：${(q && q.tokens) || 0}`))
@@ -3066,6 +3794,118 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     return `<span class="badge src" title="${esc(BILL_SOURCE_DESC[key] || label)}">${esc(label)}</span>`;
   }
 
+  /* ── v6.0.1：记账首屏的本月支出卡 ───────────────────────
+     「本月」= 浏览器本地时区的当月（与 b.spentOn 同口径，服务端存的就是本地日期串）。
+     金额一律走 fmtYuan（分 → 元），笔数含收入笔 —— 家庭账本里「28 笔」是总条数，
+     只数支出会让人以为漏记了。 */
+  /**
+   * v6.6.0：本月 vs 上月的增减。
+   * @returns {{text:string, dir:string}|null} null = 不显示（上月 0 且本月也 0）
+   * ★ 上月为 0 而本月有账时不写「+∞%」也不写「↑100%」—— 那是把「从无到有」
+   *   伪装成一个百分比。这种情况直接标「新增」。
+   */
+  function bsDelta(cur, prev) {
+    const c = Number(cur) || 0;
+    const p = Number(prev) || 0;
+    if (!c && !p) return null;
+    if (!p) return { text: '新增', dir: 'up' };
+    const pct = Math.round(((c - p) / p) * 100);
+    if (Math.abs(pct) < 1) return { text: '持平', dir: 'flat' };
+    return { text: `${pct > 0 ? '↑' : '↓'}${Math.abs(pct)}%`, dir: pct > 0 ? 'up' : 'down' };
+  }
+
+  function billStatCardHtml() {
+    /* v6.0.2：这张卡就是「记账」的全部汇总口径 —— 原来它在明细页、统计页各有一份，
+       现在只留这一张：左上「本月支出 · N 笔」+ 全家 / 我的切换，左下金额（点了开明细），
+       右侧本月花得最多的 5 个分类。
+       ★ 数据取自 /api/bills/bootstrap 的 stats（服务端一次算好），不在前端把明细再累加一遍：
+         前端手里的 state.bills 只是「本月明细」那一批，口径一旦分叉就会两处对不上。
+       ★ 只记支出，所以不再有「收入 / 结余」两格 —— 它们永远是 ¥0.00，留着只会让人疑惑。 */
+    const st = state.billStats || null;
+    const mine = state.billScope === 'mine';
+    const side = st ? (mine ? st.personal : st.family) : null;
+    const mo = (side && side.month) || null;
+    const total = mo ? (mo.expenseCents || 0) : 0;
+    const count = mo ? (mo.count || 0) : 0;
+    const rank = (st && (mine ? st.personalCategory : st.monthByCategory)) || [];
+    /* v6.5.0：PC 端本月卡改成单列铺满，排行有整行宽度可用 —— 给到 top8；
+       手机上没有这条横排（仍是右侧竖排 5 行），口径不动。 */
+    const top = rank.slice(0, isWide() ? 8 : 5);
+    /* v6.6.0 需求 3：上月同口径（服务端一次算好，见 bills.stats 的 prevMonth）。
+       总额与每一条 top 分类都拿它算「较上月」。口径跟着「全家 / 我的」一起切。 */
+    const pv = (st && st.prevMonth) || null;
+    const pvSide = pv ? (mine ? pv.personal : pv.family) : null;
+    const prevTotal = pvSide ? (Number(pvSide.expenseCents) || 0) : 0;
+    const pvRank = pv ? ((mine ? pv.personalCategory : pv.monthByCategory) || []) : [];
+    const prevMap = new Map(pvRank.map((r) => [r.category, Number(r.amountCents) || 0]));
+    /* ★ 上月一笔都没有时不画「较上月」——「新增」连着四行只会变成噪音。
+       有账才谈涨跌，这是对比这件事本身的底线。 */
+    const hasPrev = !!pvSide && (prevTotal > 0 || pvRank.length > 0);
+    const body = top.length
+      /* ★ 每一格是一颗按钮：点了就开明细抽屉并按这个分类筛选（需求 3 的前半句）。
+         用 <button> 而不是给 div 挂 data-act —— 键盘与读屏都能用，且不需要额外 role。 */
+      ? top.map((r) => {
+        const d = hasPrev ? bsDelta(r.amountCents, prevMap.get(r.category)) : null;
+        return `<button type="button" class="bs-rk" data-act="bill-cat-open" data-cat="${esc(r.category)}"
+            title="查看「${esc(r.category)}」本月支出明细">
+          <span class="bs-rk-n">${esc(r.category)}</span>
+          <span class="bs-rk-v">¥${fmtYuan(r.amountCents)}${d ? `<i class="bs-rk-d ${d.dir}">${d.text}</i>` : ''}</span>
+        </button>`;
+      }).join('')
+      : `<div class="bs-empty">${mine ? '我这个月还没记过账' : '这个月还没有记账'}</div>`;
+    const dt = hasPrev ? bsDelta(total, prevTotal) : null;
+    return `
+      <div class="stat-card bill-stat">
+        <div class="bs-top">
+          <div class="bs-l">本月支出 · <b>${count} 笔</b></div>
+        </div>
+        <div class="bs-main">
+          <div class="bs-left">
+            <button type="button" class="bs-vbtn" data-act="bill-open-sheet" title="查看本月明细">
+              <span class="sc-v">¥${fmtYuan(total)}</span>
+              <span class="bs-sub">${dt ? `<i class="bs-delta ${dt.dir}" title="较上月（${esc(pv ? pv.month : '')}）的支出">较上月 ${dt.text}</i>` : ''}<span class="bs-more">本月明细</span></span>
+            </button>
+            <!-- v6.7.0 需求 3：全家 / 我的 在手机上落到**左下角**（左列底部），
+                 右侧只留 top5；PC 由 CSS 把它抬回金额右边（版式不变）。
+                 塞在 .bs-left 里而不是另起一行 —— 另起一行会把卡再撑高 30px。 -->
+            <div class="bs-seg" data-act="bill-scope">
+              <button type="button" data-scope="all" class="${mine ? '' : 'on'}">全家</button>
+              <button type="button" data-scope="mine" class="${mine ? 'on' : ''}">我的</button>
+            </div>
+          </div>
+          <div class="bs-rank">${body}</div>
+        </div>
+
+      </div>`;
+  }
+
+  /* ── v6.0.2：本月明细抽屉 ─────────────────────────────
+     从底部升起，里面就是原来的账单明细（分类筛选 + 编辑 / 删除 + 导出）。
+     ★ 它不做独立页签，也不写进路由状态：关掉就回到聊天式记账，
+       少一个「我现在在哪一屏」的心智负担。 */
+  function billSheetHtml() {
+    const ym = todayKey().slice(0, 7);
+    const n = state.bills.length;
+    const billSearchOpen = !!state.billSearchOpen || !!state.billQuery.trim();
+    return `
+      <div class="bill-sheet">
+        <div class="bs-mask" data-act="bill-sheet-close"></div>
+        <div class="bs-panel" role="dialog" aria-modal="true" aria-label="本月明细">
+          <div class="bs-head">
+            <b>${Number(ym.slice(5, 7))} 月明细 · ${n} 笔</b>
+            <div class="bs-ops">
+              <!-- v6.6.0 需求 5：放大镜搬到「导出账单」左边 —— 两者都是明细的工具动作，
+                   搜索在左（先找）、导出在右（再拿走），与页面上「筛选 → 操作」的顺序一致。 -->
+              <button type="button" class="btn-icon bill-sheet-search${billSearchOpen ? ' on' : ''}"
+                      data-act="app-search" title="搜索账目" aria-label="搜索账目"><span class="ico ico-search" aria-hidden="true"></span></button>
+              <button type="button" class="btn-soft btn-sm" data-act="bill-export">导出账单</button>
+              <button type="button" class="bs-x" data-act="bill-sheet-close" aria-label="关闭明细">✕</button>
+            </div>
+          </div>
+          <div class="bs-body">${billListHtml()}</div>
+        </div>
+      </div>`;
+  }
   function billListHtml() {
     const cats = ['全部'].concat(allBillCats());
     const chips = cats.map((c) =>
@@ -3101,20 +3941,17 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        · 搜索框不再常驻一行 —— 和待办 / 动态 / 记录本统一，收进分类行最右侧的 🔍；
        · 「导出 CSV」改名「导出账单」，并跟「全家 / 只看我的」并排（同一行右侧），
          原来它和搜索框挤在工具行里，两个动作的层级分不清。 */
+    /* v6.0.2：抽屉里的工具行只剩「分类筛选 + 放大镜」。
+       · 全家 / 我的 不再放第二条 —— 顶上那张卡已经有一个，两处各自切换会打架；
+       · v6.0.3：放大镜回到分类行右端。记账页没有列表，搜索本来就只针对「明细」，
+         所以它留在这张抽屉里 —— 这也是全站唯一一颗不在页面右上角的放大镜。 */
     const billSearchOpen = !!state.billSearchOpen || !!state.billQuery.trim();
     return `
       <div class="card card-pad">
         <div class="list-tools bill-tools-row">
-          <div class="segmented seg-wrap bill-scope-switch" data-act="bill-scope">
-            <button type="button" data-scope="all" class="${state.billScope === 'all' ? 'on' : ''}">全家</button>
-            <button type="button" data-scope="mine" class="${state.billScope === 'mine' ? 'on' : ''}">只看我的</button>
+          <div class="cats-wrap">
+            <div class="chips cats-row">${chips}</div>
           </div>
-          <button type="button" class="btn-soft btn-sm" data-act="bill-export">导出账单</button>
-        </div>
-        <div class="cats-wrap">
-          <div class="chips cats-row">${chips}</div>
-          <button type="button" class="btn-icon bill-search-toggle${billSearchOpen ? ' on' : ''}"
-                  data-act="bill-search-toggle" title="搜索账单" aria-label="搜索账单"><span class="ico ico-search" aria-hidden="true"></span></button>
         </div>
         ${billSearchOpen ? `<div class="rec-search-row">${searchBarHtml({
           act: 'bill-query', clearAct: 'bill-q-clear', preserve: 'bill-q',
@@ -3127,224 +3964,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>`;
   }
 
-  /* ── v4.9.0 需求 2：记账日历 ────────────────────────────
-     数据聚合在服务端（GET /api/bills/calendar?month=YYYY-MM，一条 GROUP BY），
-     前端一次拉整月，格子渲染不逐日请求。口径与明细列表一致：只看支出、全家共享。
-     空状态两层：某天没记账 → 格子里只有日期数字，不放金额占位；
-     整月一笔都没有 → 网格下给一条「这个月还没有记账」。 */
-  async function refreshBillCalendar() {
-    if (!state.billCalCursor) {
-      const n = new Date();
-      state.billCalCursor = { y: n.getFullYear(), m: n.getMonth() };
-    }
-    const mm = String(state.billCalCursor.m + 1).padStart(2, '0');
-    const key = state.billCalCursor.y + '-' + mm;
-    state.billCalData = await api('/api/bills/calendar?month=' + key);
-    state.billCalLoaded = key;
-  }
-
-  /** 当前「日历查看」所在的年月键（v4.22.0：切标签时判断要不要重拉日历） */
-  function currentBillCalKey() {
-    if (!state.billCalCursor) {
-      const n = new Date();
-      state.billCalCursor = { y: n.getFullYear(), m: n.getMonth() };
-    }
-    return state.billCalCursor.y + '-' + String(state.billCalCursor.m + 1).padStart(2, '0');
-  }
-
-  /** 点开某天：拉那天的账单明细（复用明细列表接口的 from/to 范围过滤） */
-  async function refreshBillCalDay(key) {
-    state.billCalDay = key;
-    state.billCalDayBills = null;
-    render();
-    try {
-      const qs = new URLSearchParams({ from: key, to: key, limit: '50' });
-      const out = await api('/api/bills?' + qs.toString());
-      // 等待期间用户可能点了另一天：回来的如果不是当前选中的那天就丢弃
-      if (state.billCalDay === key) { state.billCalDayBills = out.bills || []; render(); }
-    } catch (err) { toast(err.message || '加载失败', 'err'); }
-  }
-
-  function billCalHtml() {
-    const n = new Date();
-    const cur = state.billCalCursor || { y: n.getFullYear(), m: n.getMonth() };
-    const { y, m } = cur;
-    const todayK = todayKey();
-    const byDate = new Map(((state.billCalData && state.billCalData.days) || []).map((d) => [d.date, d]));
-    const first = new Date(y, m, 1);
-    const startOffset = first.getDay();
-    const daysInMonth = new Date(y, m + 1, 0).getDate();
-    const cells = [];
-
-    for (let i = 0; i < 42; i++) {
-      const dayNum = i - startOffset + 1;
-      const d = new Date(y, m, dayNum);
-      const key = dateKey(d);
-      const other = dayNum < 1 || dayNum > daysInMonth;
-      const day = byDate.get(key);
-      cells.push(
-        `<button type="button" class="cal-cell${other ? ' other' : ''}${key === todayK ? ' today' : ''}${key === state.billCalDay ? ' selected' : ''}"` +
-        ` data-act="bill-cal-pick" data-date="${key}">` +
-        `<span class="d-num">${d.getDate()}</span>` +
-        (day && !other
-          ? `<span class="d-amt">¥${fmtYuan(day.expenseCents)}</span>${day.count > 1 ? `<span class="d-cnt">${day.count} 笔</span>` : ''}`
-          : '') +
-        '</button>',
-      );
-    }
-
-    const data = state.billCalData;
-    const dayBills = state.billCalDayBills;
-    return `
-      <div class="card bill-cal-card">
-        <div class="cal-head">
-          <div class="cal-title">
-            <button type="button" class="cal-jump" data-act="bill-cal-jump" title="点击跳转到指定年月">${cur.y}年${cur.m + 1}月</button>
-            <span>家庭支出 · 当月合计 ¥${fmtYuan(data ? data.monthExpenseCents : 0)}（${data ? data.monthCount : 0} 笔）</span>
-          </div>
-          <div class="cal-nav">
-            <button type="button" class="icon-btn" data-act="bill-cal-prev" title="上个月">‹</button>
-            <button type="button" class="btn-ghost btn-sm" data-act="bill-cal-today">今天</button>
-            <button type="button" class="icon-btn" data-act="bill-cal-next" title="下个月">›</button>
-          </div>
-        </div>
-        <div class="cal-week">${WEEK_CN.map((w, i) => `<span class="${i === 0 ? 'wk' : ''}">${w}</span>`).join('')}</div>
-        <div class="cal-grid" data-cal="bill">${cells.join('')}</div>
-        ${data && !data.days.length ? '<div class="empty" style="padding:14px 0 4px"><span class="em"><span class="ico ico-receipt" aria-hidden="true"></span></span>这个月还没有记账，去「记账」说一句话试试</div>' : ''}
-      </div>
-      ${state.billCalDay ? `
-      <div class="card card-pad bill-cal-day">
-        <div class="section-head">
-          <div class="section-title">${humanDate(state.billCalDay)} 的账<span class="count-pill">${dayBills ? `${dayBills.length} 笔` : '加载中…'}</span></div>
-          <button type="button" class="btn-ghost btn-sm" data-act="bill-cal-close">收起</button>
-        </div>
-        ${dayBills && dayBills.length
-          ? dayBills.map((b) => `
-            <div class="bill-row" data-key="bill-${b.id}">
-              <div class="br-main">
-                <div class="br-top">
-                  <span class="br-cat">${esc(b.category)}</span>
-                  <span class="br-amt ${b.kind === 'income' ? 'in' : 'out'}">${moneySigned(b.kind, b.amountCents)}</span>
-                </div>
-                <div class="br-sub">
-                  <span>· ${esc(b.ownerName)}</span>
-                  ${billSourceBadge(b)}
-                  ${b.note ? `<span class="br-note">${esc(b.note)}</span>` : ''}
-                </div>
-              </div>
-              ${b.mine ? `<div class="br-ops">
-                <button type="button" class="btn-ghost btn-sm" data-act="bill-edit" data-id="${b.id}">编辑</button>
-                <button type="button" class="btn-ghost btn-sm" data-act="bill-del" data-id="${b.id}">删除</button>
-              </div>` : '<span class="br-lock" title="只能编辑自己记的账"><span class="ico ico-vis-private" aria-hidden="true"></span></span>'}
-            </div>`).join('')
-          : (dayBills ? '<div class="empty" style="padding:12px 0"><span class="em">🗒️</span>这一天没有记账</div>' : '')}
-      </div>` : ''}`;
-  }
-
   /* ── 统计 ─────────────────────────────────────────────── */
 
-  function statBox(title, s, variant) {
-    /* ★ v2.0.2 只记支出：统计卡不再有「收入 / 结余」两行 ——
-       收入下线后它们永远是 ¥0.00，留着只会让人疑惑「是不是没记上」。
-       ★ v4.0.0 需求 4：日卡（stat-day，暖色）与月卡（stat-month，冷色）视觉上明确区分，
-       再配「当日 / 当月」徽标 —— 四张卡不再长得一模一样。
-       ★ v4.15.0 需求 5：新增 'range' 变体 —— 「我的/全家 · 范围合计」统计的是
-       **一段日期范围**，前面挂「当日」纯属误导（用户明确指出要去掉）。 */
-    const v = variant === 'day' ? 'day' : (variant === 'range' ? 'range' : 'month');
-    const badge = v === 'day' ? '当日' : (v === 'range' ? '' : '当月');
-    return `
-      <div class="stat-box stat-${v}">
-        <div class="sb-title">${badge ? `<span class="sb-badge sb-badge-${v}">${badge}</span>` : ''}${esc(title)}</div>
-        <div class="sb-rows">
-          <div class="sb-row"><span>支出</span><b class="out">¥${fmtYuan(s.expenseCents)}</b></div>
-        </div>
-      </div>`;
-  }
-
-  /* ── 统计（v4.12.0 需求 3：日历并入统计，拆成「筛选查看 / 日历查看」）──
-     与待办页的「待办列表 / 日历」同一种交互：seg-mini 分段 + 右侧一句说明。
-     两个子视图共用同一份数据（/api/bills/bootstrap 的 stats + /api/bills/calendar），
-     切换只改 state.billStatsView，不额外请求。 */
-
-  function billStatsHtml() {
-    const onCal = state.billStatsView === 'calendar';
-    /* v4.28.10 需求 6：两个子视图下方那两句说明整段删除 ——
-       「筛选查看 / 日历查看」这两个名字已经把各自在做什么讲完了。 */
-    const switchHtml = `
-      <div class="card card-pad stats-view-tools">
-        <div class="list-tools">
-          <div class="segmented seg-mini" data-act="bill-stats-view">
-            <button type="button" data-view="filter" class="${onCal ? '' : 'on'}">筛选查看</button>
-            <button type="button" data-view="calendar" class="${onCal ? 'on' : ''}">日历查看</button>
-          </div>
-        </div>
-      </div>`;
-    return switchHtml + (onCal ? billCalHtml() : billFilterHtml());
-  }
-
-  /**
-   * 「筛选查看」：**只剩日期范围**一种口径（需求原文：移除日期选择和月份选择）。
-   * 原来那四张「我的/全家 · 当日/当月」卡片依赖「日期」「月份」两个输入，
-   * 输入没了它们就失去了意义，所以一并去掉 —— 范围合计 + 本月分类两段反而更清楚。
-   *
-   * ★ v4.28.10 需求 6：上面那张独立的「日期范围」卡片整块删掉，
-   *   两个日期框搬进「范围合计」卡的标题行 —— 日期本来就是这张卡的口径，
-   *   单独占一张卡等于让人先读一遍标题再往下找数据。改日期即刷新，不再点「查看」。
-   */
-  function billFilterHtml() {
-    const st = state.billStats;
-    const today = todayKey();
-    const monthFirst = today.slice(0, 8) + '01';
-    if (!st) return '<div class="card empty"><span class="em"><span class="ico ico-bill-stats" aria-hidden="true"></span></span>正在统计…</div>';
-    const rg = st.range;
-    const fromV = state.billStatFrom || (rg && rg.from) || monthFirst;
-    const toV = state.billStatTo || (rg && rg.to) || today;
-    const top = rg ? (rg.family.top || []).slice(0, 8) : [];
-    const topMax = top.length ? Math.max.apply(null, top.map((r) => r.amountCents)) : 1;
-    const rank = (st.monthByCategory || []).slice(0, 8);
-    const max = rank.length ? Math.max.apply(null, rank.map((r) => r.amountCents)) : 1;
-
-    return `
-      <div class="card card-pad stat-range-card">
-        <div class="sec-head stat-range-head">
-          <span class="sec-ico sec-ico-svg" aria-hidden="true"><span class="ico ico-trend-up" aria-hidden="true"></span></span>
-          <div class="stat-range-dates">
-            <input type="date" value="${esc(fromV)}" data-act="bill-stat-from" aria-label="起始日期">
-            <span class="sr-dash">~</span>
-            <input type="date" value="${esc(toV)}" data-act="bill-stat-to" aria-label="结束日期">
-          </div>
-          <span class="sec-note">全家 ${rg ? rg.family.count : 0} 笔</span>
-        </div>
-        ${rg ? `
-        <div class="stat-grid">
-          ${statBox('我的 · 范围合计', rg.personal, 'range')}
-          ${statBox('全家 · 范围合计', rg.family, 'range')}
-        </div>
-        <div class="sb-rows range-extra">
-          <div class="sb-row"><span>我的笔数</span><b>${rg.personal.count} 笔</b></div>
-          <div class="sb-row"><span>全家笔数</span><b>${rg.family.count} 笔</b></div>
-        </div>
-        ${top.length ? top.map((r) => `
-          <div class="rank-row">
-            <span class="rk-name">${esc(r.category)}</span>
-            <span class="rk-bar"><i style="width:${Math.max(3, Math.round(r.amountCents / topMax * 100))}%"></i></span>
-            <span class="rk-val">¥${fmtYuan(r.amountCents)}</span>
-          </div>`).join('') : '<div class="empty" style="padding:12px"><span class="em"><span class="ico ico-trend-down" aria-hidden="true"></span></span>这个范围还没有支出</div>'}
-        ` : '<div class="empty" style="padding:12px"><span class="em"><span class="ico ico-trend-down" aria-hidden="true"></span></span>正在统计…</div>'}
-      </div>
-      <div class="card card-pad">
-        <div class="sec-head"><span class="sec-ico">🏷️</span><span class="sec-title">${esc(st.month)} 支出分类</span>
-          <span class="sec-note">按全家口径</span></div>
-        ${rank.length ? rank.map((r) => `
-          <div class="rank-row">
-            <span class="rk-name">${esc(r.category)}</span>
-            <span class="rk-bar"><i style="width:${Math.max(3, Math.round(r.amountCents / max * 100))}%"></i></span>
-            <span class="rk-val">¥${fmtYuan(r.amountCents)}</span>
-          </div>`).join('')
-          : '<div class="empty" style="padding:16px"><span class="em"><span class="ico ico-trend-down" aria-hidden="true"></span></span>这个月还没有支出</div>'}
-      </div>`;
-  }
-
+  /* v6.0.2：统计页下线 —— 原来那套「日期范围 + 分类排行 + 我的/全家卡」全部删掉。
+     它想回答的三个问题现在都更近：本月花了多少 → 首屏卡；花在哪 → 卡右侧 top5；
+     我的还是全家的 → 卡上的切换。少一页，也少一次「进统计要先选日期」的犹豫。 */
   /* ── 记账设置（管理员） ───────────────────────────────── */
 
   /** ISO 时间 → 「YYYY-MM-DD HH:MM」（设置页多处用） */
@@ -3374,9 +3998,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         <div class="ai-logs-sum">
           <b>${esc(q.month || '本月')}</b> 已用 <b>${Number(q.used) || 0}</b> 次 ·
           消耗 <b>${Number(q.tokens) || 0}</b> token
-          <span class="sec-note">（按自然月统计，跨月自动归零；历史记录仍保留在库里）</span>
         </div>
-        ${rows || '<div class="empty" style="padding:10px"><span class="em">🗒️</span>本月还没有调用记录</div>'}
+        ${rows || '<div class="empty" style="padding:10px"><span class="em"><span class="ico ico-file-text" aria-hidden="true"></span></span></div>'}
         ${logs.length ? `<div class="sec-note"><small>本月最近 ${logs.length} 条（新的在上）</small></div>` : ''}
       </div>`;
   }
@@ -3413,11 +4036,34 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       : `每天 ${esc(r.dailyTime || '21:00')} 推送${r.monthlyReport ? ' · 月初月报' : ''}`;
   }
 
-  /* ── v4.25.0 需求 4：记账这一类的推送渠道（个人） ──────────────
-     与「待办提醒 / 内容通知」里的渠道下拉同一套语义：留空 = 沿用「我的推送方式」。
-     报表是**按人发**的（每人一份），所以这一项必须是个人偏好，不是家庭设置。 */
-  const CAT_CHANNELS = ['wecom', 'feishu', 'dingtalk', 'mail'];
+  /* ★ v6.4.0 需求 2：三处「推送方式」下拉（待办提醒 / 内容通知 / 记账推送）
+     只列**系统已启用且配置齐全**的通道，避免选一条根本发不出去的渠道。
+     原来这里写死四条（wecom / feishu / dingtalk / mail），家里只开了邮件时
+     成员照样能选企微 —— 选完才发现收不到，还看不出为什么。
+     数据源统一到 pushOptions()（= /api/me 里 push_channels 中 enabled 的那几条）。
 
+     ★ 正在用、后来被管理员关掉的那条仍留在列表里并标「（未启用）」：
+       直接摘掉会让下拉静默跳到第一项，用户会以为自己的设置被改了。 */
+  function catChannelValues(cur) {
+    const opts = pushOptions();
+    if (cur && opts.indexOf(cur) < 0) opts.push(cur);
+    return opts;
+  }
+
+  /** 三处渠道下拉共用的 <option> 列表（cur = 当前值） */
+  function catChannelOptions(cur) {
+    return catChannelValues(cur).map((v) => {
+      const off = channelConfigured(v) ? '' : '（未启用）';
+      /* 库里的老值（auto / both，v4.28.3 已下线）没有中文名，原样显示，别写成 undefined */
+      return `<option value="${v}"${cur === v ? ' selected' : ''}>${esc(PUSH_LABEL[v] || v)}${off}</option>`;
+    }).join('');
+  }
+
+  /** 一条通道都没启用时的提示 —— 否则下拉里只剩「跟随系统」，看不出是没得选还是没配好 */
+  function catChannelNote() {
+    return pushOptions().length ? ''
+      : '<small class="field-hint">家里还没启用任何推送渠道，先到「推送配置」里开启一条。</small>';
+  }
   /** 我在「记账」这一类上单独指定的通道；'' = 跟随全局 */
   function billChannelOf() {
     const v = String((state.prefs || {}).channel_bill || '');
@@ -3438,8 +4084,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       <label class="field field-sm"><span>记账推送渠道</span>
         <select data-act="bill-channel">
           <option value=""${!cur ? ' selected' : ''}>跟随推送方式设置（首选 ${esc(PUSH_LABEL[pushChannelOf(state.me)] || '企业微信')}）</option>
-          ${CAT_CHANNELS.map((v) => `<option value="${v}"${cur === v ? ' selected' : ''}>${esc(PUSH_LABEL[v])}</option>`).join('')}
-        </select></label>`;
+          ${catChannelOptions(cur)}
+        </select>${catChannelNote()}</label>`;
   }
 
   /**
@@ -3456,8 +4102,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       <label class="field field-sm"><span>我的推送方式</span>
         <select data-act="my-channel" data-kind="${kind === 'notify' ? 'notify' : 'todo'}">
           <option value=""${!cur ? ' selected' : ''}>跟随推送方式设置（首选 ${esc(PUSH_LABEL[pushChannelOf(state.me)] || '企业微信')}）</option>
-          ${CAT_CHANNELS.map((v) => `<option value="${v}"${cur === v ? ' selected' : ''}>${esc(PUSH_LABEL[v])}</option>`).join('')}
-        </select></label>`;
+          ${catChannelOptions(cur)}
+        </select>${catChannelNote()}</label>`;
   }
 
   /** 成员也能改自己的「记账推送渠道」——报表设置那一堆仍只有管理员能改 */
@@ -3566,7 +4212,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
               q.exhausted ? ' · <span class="warn-text">已用完</span>' : ''}</small></div>
             <input type="number" class="inp-compact" min="1" max="1000000" inputmode="numeric"
                    data-act="bill-ai-limit" value="${esc(String(r.aiMonthlyLimit || 1000))}" title="月度额度上限"></div>
-          <div class="row"><div class="r-label"><b>调用日志</b><small>每次的 token / 耗时 / 成败</small></div>
+          <div class="row"><div class="r-label"><b>调用日志</b></div>
             <div class="row-ops">
               <button type="button" class="btn-ghost btn-sm" data-act="bill-ai-logs-open"${state.billAiLogs ? ' disabled' : ''}>展开</button>
               <button type="button" class="btn-ghost btn-sm" data-act="bill-ai-logs-close"${state.billAiLogs ? '' : ' disabled'}>收起</button>
@@ -3672,29 +4318,132 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   /* v4.17.0 需求 5：自动识别分类规则 —— 用户可维护的「关键词 → 分类」。
      一句话记账 / 截图识别 / AI 结果归一三处共用；内置关键词表仍在，用户规则优先。
-     v4.18.0 需求 2：内置规则**默认预置**在设置框里（没存过自定义规则就显示内置原文），
-     用户直接在预置文本上增删改；「恢复默认」一键还原成内置表。 */
-  function billCatRulesHtml() {
+     v4.18.0 需求 2：内置规则**默认预置**（没存过自定义规则就以内置表为准），
+     「恢复默认」一键还原成内置表。
+
+     ★ v6.4.0 需求 3：关键词一多，一整块 textarea 就没法看了 ——
+       十几条「餐饮：饭、餐、吃、早饭、午饭、加班餐…」挤在一个十行的框里，
+       想看某条规则里到底有哪些词，只能通读全文。
+       现在默认是**标签墙**：一条规则一张小卡（分类名 + 词数 + 删整条），
+       关键词是一排可点掉的胶囊；加词走底部一条「分类 + 关键词」输入条，
+       分类可点选已有、也可直接打新名字，关键词一次能填多个。
+       要整段粘贴 / 大改时点右上「批量编辑」切回原来那个 textarea，
+       格式、保存链路、恢复默认都还在那儿（服务端两种入参都认）。 */
+
+  /** 内置规则原文（「餐饮：饭、餐、吃」）→ [{cat,kws}] —— 只给界面读，不做校验 */
+  function parseCatRulesText(text) {
+    return String(text || '').split('\n').map((line) => line.trim()).filter(Boolean)
+      .map((line) => {
+        const i = line.search(/[:：]/);
+        if (i < 0) return null;
+        return {
+          cat: line.slice(0, i).trim(),
+          kws: line.slice(i + 1).split(/[、,，;；\s]+/).map((w) => w.trim()).filter(Boolean),
+        };
+      })
+      .filter((r) => r && r.cat && r.kws.length);
+  }
+
+  /** 规则数组 → 原文（批量编辑框的初始内容） */
+  function catRulesText(rules) {
+    return (rules || []).map((r) => `${r.cat}：${(r.kws || []).join('、')}`).join('\n');
+  }
+
+  /** 界面上正在生效的那份规则：服务端有就用服务端，没有就用内置表 */
+  function catRulesOf() {
     const rep = (state.billMeta && state.billMeta.reports) || {};
     const rules = rep.catRules || [];
-    const text = rules.length
-      ? rules.map((x) => `${x.cat}：${(x.kws || []).join('、')}`).join('\n')
-      : String(rep.catRulesBuiltin || '');
+    if (rules.length) return rules;
+    return parseCatRulesText(rep.catRulesBuiltin || '');
+  }
+
+  /** 存整份规则：数组直接交给服务端（parseCatRules 认数组），成功后重新拉一次 */
+  async function saveCatRules(arr, okMsg) {
+    try {
+      await api('/api/bills/settings', { method: 'POST', body: { catRules: arr } });
+      await refreshBills();
+      render();
+      toast(okMsg || '分类规则已保存', 'ok');
+    } catch (err) { toast(err.message || '保存规则失败', 'err'); }
+  }
+
+  /** 一条规则一张小卡：分类名 + 词数 + 删整条 + 一排可删的关键词胶囊 */
+  function catRuleRowHtml(r) {
+    const kws = (r.kws || []).map((w) => `<span class="kw-pill">${esc(w)}<button type="button"
+      class="kw-x" data-act="cat-kw-del" data-cat="${esc(r.cat)}" data-kw="${esc(w)}"
+      title="删掉「${esc(w)}」" aria-label="删掉关键词 ${esc(w)}">×</button></span>`).join('');
     return `
-        <div class="sub-head">自动识别分类规则</div>
+        <div class="cat-rule">
+          <div class="cat-rule-head">
+            <b>${esc(r.cat)}</b>
+            <span class="cat-rule-n">${(r.kws || []).length} 个词</span>
+            <button type="button" class="btn-icon cat-rule-del" data-act="cat-rule-del"
+              data-cat="${esc(r.cat)}" title="删掉这条规则" aria-label="删掉「${esc(r.cat)}」这条规则"><span class="ico ico-trash" aria-hidden="true"></span></button>
+          </div>
+          <div class="cat-kws">${kws}</div>
+        </div>`;
+  }
+
+  function billCatRulesHtml() {
+    const rules = catRulesOf();
+    const kwTotal = rules.reduce((n, r) => n + (r.kws || []).length, 0);
+    const batch = !!state.catRulesBatch;
+    const head = `
+        <div class="sub-head cat-rules-head"><span>自动识别分类规则</span>
+          <button type="button" class="btn-ghost btn-sm" data-act="bill-cat-rules-mode">${batch ? '标签查看' : '批量编辑'}</button></div>`;
+
+    /* 批量模式：就是原来那个 textarea（格式 / 保存 / 恢复默认一字未改） */
+    if (batch) {
+      return `${head}
         <div class="row row-stack"><div class="r-label"><b>关键词 → 分类</b>
           <!-- v4.28.11（图 9）：原来那三行说明删掉，只留一行「怎么写」——
                格式不写用户没法填，其它（预置了什么、什么时候生效、兜底逻辑）都属于说明书。 -->
           <small>每行一条：分类：关键词1、关键词2（最多 50 条）</small></div>
-          <textarea data-mk="cat-rules" rows="10" data-min-h="0" autocomplete="off"
-            placeholder="餐饮：饭、餐、吃…">${esc(text)}</textarea></div>
+          <textarea data-mk="cat-rules" rows="12" data-min-h="0" autocomplete="off"
+            placeholder="餐饮：饭、餐、吃…">${esc(catRulesText(rules))}</textarea></div>
         <div class="status-ops">
           <button type="button" class="btn-ghost btn-sm" data-act="bill-cat-rules-save">保存规则</button>
           <button type="button" class="btn-ghost btn-sm" data-act="bill-cat-rules-reset">恢复默认</button>
         </div>`;
+    }
+
+    /* 标签模式：一行汇总 + 每类一张小卡 + 底部一个加词条 */
+    return `${head}
+        <div class="cat-rules-sum">${rules.length} 条规则 · ${kwTotal} 个关键词</div>
+        <div class="cat-rules">${rules.map(catRuleRowHtml).join('')
+          || '<div class="empty" style="padding:12px 0">还没有规则，在下面加一条</div>'}</div>
+        <div class="cat-rule-add">
+          <input type="text" class="inp-compact" data-act="cat-kw-cat" list="cat-rule-cats"
+                 placeholder="分类" maxlength="12" autocomplete="off">
+          <datalist id="cat-rule-cats">${rules.map((r) => `<option value="${esc(r.cat)}"></option>`).join('')}</datalist>
+          <input type="text" class="inp-compact grow" data-act="cat-kw-text"
+                 placeholder="关键词，多个用、隔开" maxlength="80" autocomplete="off">
+          <button type="button" class="btn-primary btn-sm" data-act="cat-kw-add">添加</button>
+        </div>`;
   }
 
-  /** 保存分类规则：textarea 原文直接交给服务端解析（格式错误原样报 400 里的那句话） */
+  /** 加关键词：分类可以是已有的，也可以是新名字；一次可填多个词 */
+  async function addCatRuleKw() {
+    const catEl = document.querySelector('[data-act="cat-kw-cat"]');
+    const kwEl = document.querySelector('[data-act="cat-kw-text"]');
+    const cat = String((catEl && catEl.value) || '').trim().replace(/[\s,，、]+/g, '').slice(0, 12);
+    const words = String((kwEl && kwEl.value) || '').split(/[、,，;；\s]+/).map((w) => w.trim()).filter(Boolean);
+    if (!cat) { toast('先填分类', 'err'); if (catEl) catEl.focus(); return; }
+    if (!words.length) { toast('先填关键词', 'err'); if (kwEl) kwEl.focus(); return; }
+    const bad = words.find((w) => w.length > 20 || /[:：]/.test(w));
+    if (bad) { toast(`关键词「${bad}」不合适：20 字以内，且不能带冒号`, 'err'); return; }
+    const next = catRulesOf().map((r) => ({ cat: r.cat, kws: (r.kws || []).slice() }));
+    let rule = next.find((r) => r.cat === cat);
+    if (!rule) {
+      if (next.length >= 50) { toast('分类规则最多 50 条', 'err'); return; }
+      rule = { cat, kws: [] };
+      next.push(rule);
+    }
+    for (const w of words) if (rule.kws.indexOf(w) < 0) rule.kws.push(w);
+    await saveCatRules(next, `已加 ${words.length} 个关键词`);
+  }
+
+/** 保存分类规则：textarea 原文直接交给服务端解析（格式错误原样报 400 里的那句话） */
   async function saveBillCatRules(msg) {
     const el = document.querySelector('#main [data-mk="cat-rules"]')
       || document.querySelector('#modal-layer [data-mk="cat-rules"]');
@@ -3730,8 +4479,9 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   /** 三个数据源一起回读，最后只渲染一次（少两次无用重绘） */
   async function reloadBillAll() {
     await Promise.all([refreshBills(), refreshBillList(), refreshBillChat(), refreshBillServerDrafts()]);
-    /* v4.22.0 需求 3：账单变了 → 日历缓存作废，下次进「日历查看」时重拉一次 */
-    state.billCalLoaded = '';
+    /* v6.0.1：账一变，首页那张月历上「哪天有账」的圆点与当月支出合计就过期了 ——
+       这里顺手标记一下，回到首页时由 refreshHomeMonth 重拉（不在这里多打一次请求）。 */
+    state.homeMonthLoaded = '';
     render();
   }
 
@@ -3877,6 +4627,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   }
 
   function startBillOcr() {
+    /* v6.5.0：未配置 / 额度用完时按钮仍可点，点下去用一句提示说清原因 ——
+       原来这里是 disabled，用户点不动也看不出为什么。 */
+    const m = state.billMeta || {};
+    if (!m.ocrConfigured) { toast('未配置AI识别'); return; }
+    if ((m.quota || {}).exhausted) { toast('本月截图识别额度已用完', 'warn'); return; }
     const f = $('#bill-ocr-file');
     if (f) f.click();
   }
@@ -3939,7 +4694,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   }
 
   function openBillEdit(id) {
-    const b = state.bills.filter((x) => x.id === id)[0];
+    /* v6.0.1：首页「当天聚合」里的账可能不在 state.bills（那是最近一批明细）里，
+       而是刚从 /api/bills?from&to 拉回来的那一天 —— 两处都找，否则点开没反应。 */
+    const b = state.bills.filter((x) => x.id === id)[0]
+      || (state.homeDayBills || []).filter((x) => x.id === id)[0];
     if (!b) return;
     state.billOcrDraft = {
       mode: 'edit',
@@ -4781,7 +5539,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         <label class="field fld"><input class="fld-inp" type="text" data-mk="wc-corp" maxlength="64" value="${esc(w.corpId || '')}" placeholder="ww 开头的一串字符"><span class="flab">企业ID</span></label>
         <label class="field fld"><input class="fld-inp" type="text" data-mk="wc-agent" maxlength="20" value="${esc(w.agentId || '')}" placeholder="纯数字，例如 1000002"><span class="flab">应用AgentId</span></label>
         <label class="field fld"><input class="fld-inp" type="password" data-mk="wc-secret" maxlength="128" value=""
-                 placeholder="${w.hasSecret ? '已保存，留空表示不修改' : '填应用详情里的 Secret'}"><span class="flab">应用Secret</span></label>
+                 placeholder="${w.hasSecret ? '' : '填应用详情里的 Secret'}"><span class="flab">应用Secret</span></label>
         <label class="field fld"><input class="fld-inp" type="text" data-mk="wc-token" maxlength="32" value="${esc(w.token || '')}" placeholder="接收消息设置里自己填的 Token"><span class="flab">Token</span></label>
         <label class="field fld"><input class="fld-inp" type="text" data-mk="wc-aes" maxlength="43" value="${esc(w.aesKey || '')}" placeholder="43 位，点「随机获取」生成"><span class="flab">EncodingAESKey</span></label>
 
@@ -4794,7 +5552,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         <label class="field fld"><input class="fld-inp" type="text" data-mk="wc-proxy-url" maxlength="300" value="${esc(w.proxyUrl || '')}"
                  placeholder="例如 https://relay.example.com/wecom"><span class="flab">代理地址</span><small class="field-hint">（中转机上的反代基址，转发到 qyapi.weixin.qq.com）</small></label>
         <label class="field fld"><input class="fld-inp" type="password" data-mk="wc-proxy-token" maxlength="128" value=""
-                 placeholder="${w.hasProxyToken ? '已保存，留空表示不修改' : '自定义一串随机字符，中转机用它校验请求'}"><span class="flab">代理鉴权Token</span></label>
+                 placeholder="${w.hasProxyToken ? '' : '自定义一串随机字符，中转机用它校验请求'}"><span class="flab">代理鉴权Token</span></label>
         <div class="note-box">
           启用后：白名单里只需填<b>中转服务器的固定 IP</b>，家里服务器换网 / 换机都不用再动后台。
         </div>
@@ -4917,6 +5675,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        不展开也能确认「现在是什么状态」。 */
 function meFold(key, icon, title, note, inner, extraCls) {
 const open = !!(state.meOpen && state.meOpen[key]);
+const bodyOpen = open;
 /* 图标已经是 HTML（<span class="ico ...">）时给容器加 sec-ico-svg：
    .sec-ico 默认 grayscale(1)+opacity .55，单类覆盖不了那两条，必须双类。 */
 const svgIcon = /^<span class="ico /.test(icon);
@@ -4931,7 +5690,7 @@ return `
           <span class="sec-note">${esc(note)}</span>
           <span class="fold-caret">${open ? '收起' : '展开'}<i>${open ? '⌃' : '⌄'}</i></span>
         </button>
-        <div class="fold-body${open ? '' : ' hidden'}">${inner}</div>
+        <div class="fold-body${bodyOpen ? '' : ' hidden'}">${inner}</div>
       </section>`;
   }
 
@@ -4964,9 +5723,12 @@ return `
                      title="查看 ${esc(m.display_name)} 的全部参数">${avatarHtml(m.display_name)}</button>`
           : avatarHtml(m.display_name)}
         <div class="r-label">
-          <b class="${m.deleted ? 'off-name' : ''}">${esc(m.display_name)}${m.id === me.id ? ' <span class="badge">我</span>' : ''}${m.is_admin ? ' <span class="badge cat">管理员</span>' : ''}${m.deleted ? ' <span class="badge off">已停用</span>' : ''}${m.record_lock_enabled && !m.deleted ? ' <span class="badge priv"><span class="ico ico-vis-private" aria-hidden="true"></span>记录本已上锁</span>' : ''}</b>
+          <b class="${m.deleted ? 'off-name' : ''}">${esc(m.display_name)}${m.id === me.id ? ' <span class="badge">我</span>' : ''}${m.is_admin ? ' <span class="badge cat">管理员</span>' : ''}${m.deleted ? ' <span class="badge off">已停用</span>' : ''}</b>
           <small>@${esc(m.username)}${m.deleted ? ' · 数据已保留' : ''}</small>
         </div>
+        ${me.is_admin && !m.deleted
+          ? `<button type="button" class="btn-ghost btn-sm" data-act="member-info" data-id="${m.id}"
+                   title="查看 ${esc(m.display_name)} 的全部参数">查看</button>` : ''}
         ${me.is_admin && m.id !== me.id ? (m.deleted
           ? `<button type="button" class="btn-soft btn-sm" data-act="member-enable" data-id="${m.id}" data-name="${esc(m.display_name)}"
                    title="恢复该账号，所有数据原样保留">启用</button>`
@@ -5024,20 +5786,16 @@ return `
           <div class="prof-cap">账号</div>
           <div class="prof-list">
             ${profItem({ ico: '<span class="ico ico-user" aria-hidden="true"></span>', act: 'me-rename', label: '昵称',
-              val: esc(me.display_name), sub: '家人看到的称呼，改完立即生效' })}
+              val: esc(me.display_name) })}
             ${profItem({ ico: '<span class="ico ico-image" aria-hidden="true"></span>', act: 'me-avatar', label: '头像',
-              val: me.avatar ? '自定义' : '默认',
-              sub: me.avatar ? '已使用自定义头像' : '默认使用昵称首字' })}
+              val: me.avatar ? '自定义' : '默认' })}
             ${profItem({ ico: '<span class="ico ico-at" aria-hidden="true"></span>', act: 'me-username', label: '登录账号',
-              val: `当前：@${esc(me.username)}`, sub: '改完用新账号登录' })}
+              val: `当前：@${esc(me.username)}` })}
           </div>
           <div class="prof-cap">安全</div>
           <div class="prof-list">
             ${profItem({ ico: '<span class="ico ico-key" aria-hidden="true"></span>', act: 'record-lock', label: '记录本访问密码',
-              badge: `<span class="pi-badge${lockOn ? ' on' : ''}">${lockOn ? '已开启' : '未开启'}</span>`,
-              sub: lockOn
-                ? `${me.record_lock_custom ? '自定义密码' : '复用登录密码'} · 登录密码同样能解锁`
-                : '可复用登录密码，也可以单独设一个' })}
+              badge: `<span class="pi-badge${lockOn ? ' on' : ''}">${lockOn ? '已开启' : '未开启'}</span>` })}
             ${profItem({ ico: '<span class="ico ico-vis-private" aria-hidden="true"></span>', act: 'me-password', label: '修改密码',
               sub: '改完本机退出，需要重新登录' })}
           </div>
@@ -5088,7 +5846,7 @@ return `
             <button type="button" class="btn-ghost btn-sm" data-act="push-logs-open">查看</button>
           </div>` : ''}
         </div>
-        <div class="sub-head">运行状态（消息到底发没发出去，在这里自己排查）</div>
+        <div class="sub-head">运行状态</div>
         <div id="msg-run-state">
           ${remindStatusBlock(s)}
           ${notifyStatusBlock(s)}
@@ -5136,7 +5894,7 @@ return `
     /* 一块群机器人通道的配置区（飞书 / 钉钉同构，只有文案与接口名不同）
        v4.28.11（图 1 / 图 2 / 图 6）：删掉折叠头那行「已配置 · 群机器人建在哪个群…」、
        Webhook 下的「已配置：https://…」、加签密钥左侧的解释 ——
-       开没开看右边那个复选框，配没配就看「已保存，留空表示不修改」的 placeholder。 */
+       开没开看右边那个复选框，配没配看输入框是不是空着的。 */
     const hookBox = (which, label, open, on, st) => `
         <div class="row-list">
           <div class="row">
@@ -5153,7 +5911,7 @@ return `
             <div class="row row-stack">
               <div class="r-label"><b>Webhook 地址</b></div>
               <input type="text" data-mk="hook-${which}-webhook" maxlength="500"
-                     value="" placeholder="${st.configured ? '已保存，留空表示不修改' : (which === 'feishu' ? 'https://open.feishu.cn/open-apis/bot/v2/hook/…' : 'https://oapi.dingtalk.com/robot/send?access_token=…')}">
+                     value="" placeholder="${st.configured ? '' : (which === 'feishu' ? 'https://open.feishu.cn/open-apis/bot/v2/hook/…' : 'https://oapi.dingtalk.com/robot/send?access_token=…')}">
             </div>
             <div class="row"><div class="r-label"><b>加签密钥</b></div>
               <input type="password" data-mk="hook-${which}-secret" maxlength="100" value="" placeholder="留空不改"></div>
@@ -5180,14 +5938,14 @@ return `
         </div>
         <div class="push-sub${mailOpen ? '' : ' hidden'}" id="push-mail-box">
           <div class="row-list">
-            <div class="row"><div class="r-label"><b>SMTP 服务器</b><small>QQ / 163 邮箱用默认即可</small></div>
+            <div class="row"><div class="r-label"><b>SMTP 服务器</b></div>
               <input type="text" class="inp-compact" data-mk="smtpHost" maxlength="100" value="${esc((s && s.smtpHost) || 'smtp.qq.com')}"></div>
-            <div class="row"><div class="r-label"><b>端口</b><small>465 = SSL（推荐）</small></div>
+            <div class="row"><div class="r-label"><b>端口</b></div>
               <input type="number" class="inp-compact" data-mk="smtpPort" min="1" max="65535" value="${Number(s && s.smtpPort) || 465}"></div>
-            <div class="row"><div class="r-label"><b>发件邮箱</b><small>提醒邮件的「发件人」</small></div>
+            <div class="row"><div class="r-label"><b>发件邮箱</b></div>
               <input type="email" class="inp-compact" data-mk="smtpUser" maxlength="254" value="${esc((s && s.smtpUser) || '')}" placeholder="you@qq.com"></div>
             <div class="row"><div class="r-label"><b>授权码</b>
-              <small>${s && s.hasSmtpPass ? '已保存，留空表示不修改' : '不是登录密码，是邮箱设置里的「授权码」'}</small></div>
+              ${s && s.hasSmtpPass ? '' : '<small>不是登录密码，是邮箱设置里的「授权码」</small>'}</div>
               <input type="password" class="inp-compact" data-mk="smtpPass" maxlength="200" value="" placeholder="留空不改"></div>
           </div>
           <div class="status-ops">
@@ -5227,7 +5985,10 @@ return `
         </div>
         <input type="file" accept="application/json,.json" class="hidden" id="restore-file">`;
 
-    return `
+    /* v6.0.4：「我的」页就用方案 A（一张分组卡里折叠）。
+       B（卡片墙）与 C（分段）连同临时切换条一起删掉了 —— 留着两套就等于
+       两套都得跟着改，迟早分叉。 */
+    return `<div class="me-plan">` + `
       <!-- v5.0.9（方案 C）：这一块就是「我的」页的大标题区 —— 昵称放大成 h1，
            身份徽章与锁状态跟在下面一行；头像、.who b、data-act 全部原样保留。 -->
       <div class="page-hero me-hero">
@@ -5238,31 +5999,26 @@ return `
           </button>
           <div class="who">
             <b class="hero-title">${esc(me.display_name)}</b>
-            <!-- ★ v4.28.1 需求 2：身份、锁状态做成一枚枚小徽章摆在账号后面，
-                 比原来一句「@mama · 管理员」更容易扫读。 -->
+            <!-- v6.8.0 需求 6：身份区不再重复展示记录本锁状态（个人资料里有入口），
+                 这里只留账号与管理员徽章。 -->
             <div class="me-sub hero-sub"><span class="me-handle">@${esc(me.username)}</span>${me.is_admin
-              ? '<span class="badge cat">管理员</span>' : ''}${lockOn
-              ? '<span class="badge priv"><span class="ico ico-vis-private" aria-hidden="true"></span>记录本已上锁</span>' : ''}</div>
-          </div>
-      </div>
-      </div>
-
-      <!-- ① 外观主题：**唯一不折叠**的分区（需求原文）。
-           三张卡片直接给出「另外两套长什么样」，看得见才好选。 -->
-      <section class="card sec">
-        ${secHead('<span class="ico ico-palette" aria-hidden="true"></span>', '外观主题')}
-        <div class="theme-wrap">
-          <div class="theme-grid">
-            ${THEMES.map((t) => `
-              <button type="button" class="theme-card${state.theme === t ? ' on' : ''}"
-                      data-act="theme-pick" data-theme="${t}" aria-pressed="${state.theme === t ? 'true' : 'false'}">
-                <span class="theme-swatch f-${t}"><i></i><i></i><i></i></span>
-                <span class="theme-name">${THEME_META[t].name}<span class="theme-check">✓</span></span>
-                <span class="theme-desc">${THEME_META[t].desc}</span>
-              </button>`).join('')}
+              ? '<span class="badge cat">管理员</span>' : ''}</div>
           </div>
         </div>
-      </section>
+        <!-- v6.6.0 需求 4：外观主题搬进上面这块身份区，缩成一行小胶囊。
+             它原来是一整张卡（分区标题 + 四张预览卡），在首屏占掉近两百像素，
+             而它半个月也未必点一次。现在它是身份的一部分：我是谁、我用什么颜色，
+             一起读。四枚胶囊仍是 [data-act="theme-pick"]，aria-pressed 照旧。 -->
+        <div class="me-themes" role="group" aria-label="外观主题">
+          ${THEMES.map((t) => `
+            <button type="button" class="me-theme${state.theme === t ? ' on' : ''}"
+                    data-act="theme-pick" data-theme="${t}" title="${esc(THEME_META[t].desc)}"
+                    aria-pressed="${state.theme === t ? 'true' : 'false'}">
+              <span class="theme-swatch f-${t}" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="mt-name">${THEME_META[t].name}</span>
+            </button>`).join('')}
+        </div>
+      </div>
 
       <!-- v5.0.9（方案 C）：八个设置分区收进**一张**分组卡，行与行之间只靠 1px 线分开
            （iOS 分组列表）。原来每区一张卡、一屏八张卡加八个间隙，层级被间隙切碎了。 -->
@@ -5281,8 +6037,7 @@ return `
             <button type="button" class="btn-soft btn-sm" data-act="admin-settings">设置</button>
           </div>
         </div>` : ''}
-        <div class="sub-head sub-head-row">成员（${activeMembers().length} 人）${
-          me.is_admin ? '<span class="sub-head-hint">点击成员头像查看参数</span>' : ''}</div>
+        <div class="sub-head sub-head-row">成员（${activeMembers().length} 人）</div>
         <div class="row-list">${members}</div>${
           me.is_admin && state.members.some((m) => m.deleted)
             ? '<div class="off-hint">已停用账号仅在此处可见，数据全部保留，可随时启用。</div>' : ''}`)}
@@ -5302,7 +6057,7 @@ return `
       ${meFold('system', '<span class="ico ico-info" aria-hidden="true"></span>', '系统状态', `v${esc((state.config && state.config.version) || '?')}`, systemStatusHtml(s, g, cfg))}
       </div>
 
-      <div class="app-foot">${brandFootHtml()}</div>`;
+      <div class="app-foot">${brandFootHtml()}</div>` + '</div>';
   }
 
   /* ═══ 系统状态（v4.12.0：从「关于与系统状态」扩成「管理员的默认配置一览」）═══
@@ -5499,7 +6254,13 @@ return `
       try { savePostEditDraftNow(); } catch { /* 同上 */ }
     }
     if (el) el.remove();
-    recViewId = null;           // 查看页随弹窗一起结束
+    /* v6.0.1：记录详情已经是**页内视图**，关弹窗时一并退回列表 ——
+       从详情点「编辑」、保存完正好回到列表，不用再点一次返回。
+       （详情自己的返回按钮走 rec-close，不会经过这里。） */
+    recViewId = null;
+    /* v6.0.3：PC 端的记录查看弹窗同样要清 —— 否则关掉之后 recRefreshView
+       还会拿着一个已经不存在的 id 去刷 holder（刷不到，但状态是脏的）。 */
+    recModalId = null;
   }
 
   /* ★ 取值范围是「弹窗优先，其次页面本体」。
@@ -5918,68 +6679,23 @@ return `
     if (img) { img.removeAttribute('src'); img.style.transform = ''; }
   }
 
-  /* ═══ 图片长按 / 右键菜单：查看大图、保存图片 ═══════════ */
+  /* ═══ 图片长按：交回系统浏览器（v6.4.0 需求 5）═══════════════════
+     原来长按 500ms（桌面右键）会弹项目自己的一层「查看大图 · 保存图片」菜单，
+     等于替系统做了一件系统本来就做得更好的事：安卓 / iOS 长按图片自带的
+     「存储图像 / 拷贝 / 分享」直接就能用，还不会和灯箱手势打架。
+     现在一律不拦 —— 长按 = 系统菜单，点一下仍然是看大图（data-act="img-view"）。
+     ★ 唯一例外是发帖页的缩略图（data-nomenu）：那里长按是「拖拽排序」，
+       系统菜单弹出来会把手势打断，所以只对它们吃掉 contextmenu。 */
 
-  const MENU_SELECTOR = '.post-imgs img, .rec-thumbs img, .rec-view-imgs img, .thumb img, #lightbox img';
-  const longPress = { timer: null, fired: false };
-
-  function closeImgMenu() {
-    const m = $('#img-menu');
-    if (m) m.remove();
-  }
-
-  function openImgMenu(src, x, y, gallery) {
-    closeImgMenu();
-    if (!src) return;
-    const menu = document.createElement('div');
-    menu.id = 'img-menu';
-    menu.setAttribute('data-gal', JSON.stringify(Array.isArray(gallery) && gallery.length ? gallery : [src]));
-    menu.innerHTML = `
-      <button type="button" data-act="img-menu-view" data-src="${esc(src)}"><span class="ico ico-search" aria-hidden="true"></span>查看大图</button>
-      <button type="button" data-act="img-menu-save" data-src="${esc(src)}">⬇️ 保存图片</button>
-      <button type="button" data-act="img-menu-cancel">取消</button>`;
-    document.body.appendChild(menu);
-    const rect = menu.getBoundingClientRect();
-    menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
-    menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
-  }
-
+  /** 当前图片的 src（v6.4.0 起只剩图组解析在用） */
   function imgSrcOf(img) {
     return img.getAttribute('src') || img.src || '';
   }
 
-  // 桌面：右键弹菜单（替代浏览器默认图片菜单，交互一致）
   document.addEventListener('contextmenu', (e) => {
-    const img = e.target && e.target.closest ? e.target.closest(MENU_SELECTOR) : null;
-    if (!img) return;
-    /* v4.28.12：发帖页缩略图上「右键 / 长按」的语义是排序，不是看图 ——
-       只吃掉浏览器默认菜单（含安卓的「保存图片」），不弹我们自己的图片菜单。 */
-    if (img.hasAttribute('data-nomenu')) { e.preventDefault(); return; }
-    e.preventDefault();
-    openImgMenu(imgSrcOf(img), e.clientX, e.clientY, galleryOf(img));
+    const img = e.target && e.target.closest ? e.target.closest('.thumb img[data-nomenu]') : null;
+    if (img) e.preventDefault();
   });
-
-  // 移动端：长按 500ms 弹菜单
-  document.addEventListener('touchstart', (e) => {
-    const img = e.target && e.target.closest ? e.target.closest(MENU_SELECTOR) : null;
-    /* data-nomenu：发帖页缩略图（长按是排序），连计时器都不要起 ——
-       否则 0.4s 起拖、0.5s 又把图片菜单盖在拖拽层上面。 */
-    if (!img || img.hasAttribute('data-nomenu') || e.touches.length !== 1) return;
-    const t = e.touches[0];
-    longPress.fired = false;
-    clearTimeout(longPress.timer);
-    longPress.timer = setTimeout(() => {
-      longPress.fired = true;
-      openImgMenu(imgSrcOf(img), t.clientX, t.clientY, galleryOf(img));
-    }, 500);
-  }, { passive: true });
-  document.addEventListener('touchmove', () => clearTimeout(longPress.timer), { passive: true });
-  document.addEventListener('touchend', (e) => {
-    clearTimeout(longPress.timer);
-    // 长按已弹菜单时，吞掉随后的合成 click，避免误开灯箱
-    if (longPress.fired) { longPress.fired = false; if (e.cancelable) e.preventDefault(); }
-  }, { passive: false });
-  document.addEventListener('touchcancel', () => clearTimeout(longPress.timer));
 
   /* ═══ 通用长按（记录本分类删除等） ═══════════════════════
      手机上长按 500ms、电脑上右键，触发 [data-longpress] 上声明的动作。
@@ -5997,28 +6713,47 @@ return `
     else if (kind === 'bill-cat-del') delBillCategory(el.dataset.kind, el.dataset.cat);
   }
 
+  /** ★ v6.3.1：同一次长按只许动作一次。
+     安卓长按会「先到 500ms 计时器、浏览器再补一个 contextmenu」，两条路径各跑一次，
+     表现就是「点『取消』之后又弹一遍确认框」（用户实测反馈）。
+     ★ 不能用时间窗口去重：confirm 是**阻塞**的，第二条事件可能被对话框拖到几十秒后，
+       时间差完全不可靠。这里按「手势来源」配对：同目标 + 已执行过一次 + 开关还开着
+       → 认定是这次手势的另一条路径，吃掉；空闲状态下的新长按 / 新右键照常执行。 */
+  let lpJustKey = '';
+  let lpJustOpen = false;       // 这一次手势已经执行过一次，正等着接住第二条路径
+  let lpTouchActive = false;    // 手指还在屏上（contextmenu 先到时用它判断计时器会不会补上）
+  function lpFire(el, from) {
+    const key = String(el.dataset.longpress || '') + '|' + String(el.dataset.id || el.dataset.cat || '');
+    /* 同一次长按的第二条路径：关掉开关、直接退场，绝不跑第二次删除 / 归档 */
+    if (lpJustKey === key && lpJustOpen) { lpJustOpen = false; return; }
+    runLongPress(el);
+    lpJustKey = key;
+    /* 触摸路径一定会跟一个补发的 contextmenu；contextmenu 路径只有在「手指还在屏上」
+       时才会跟一个计时器。两者都提前把开关打开，让后到的那条被吃掉。 */
+    lpJustOpen = from === 'touch' || lpTouchActive;
+  }
+
   document.addEventListener('touchstart', (e) => {
     const el = lpTarget(e);
     if (!el || e.touches.length !== 1) return;
-    // 图片长按有自己的菜单（查看大图 / 保存图片），别和卡片长按同时触发两个菜单
-    if (e.target.closest && e.target.closest(MENU_SELECTOR)) return;
     lpGeneric.fired = false;
+    lpTouchActive = true;
     clearTimeout(lpGeneric.timer);
-    lpGeneric.timer = setTimeout(() => { lpGeneric.fired = true; runLongPress(el); }, 500);
+    lpGeneric.timer = setTimeout(() => { lpGeneric.fired = true; lpFire(el, 'touch'); }, 500);
   }, { passive: true });
   document.addEventListener('touchmove', () => clearTimeout(lpGeneric.timer), { passive: true });
   document.addEventListener('touchend', (e) => {
     clearTimeout(lpGeneric.timer);
+    lpTouchActive = false;
     // 长按已触发时吞掉随后的合成 click，避免「删除」之后又顺手做了一次筛选
     if (lpGeneric.fired) { lpGeneric.fired = false; if (e.cancelable) e.preventDefault(); }
   }, { passive: false });
-  document.addEventListener('touchcancel', () => clearTimeout(lpGeneric.timer));
+  document.addEventListener('touchcancel', () => { clearTimeout(lpGeneric.timer); lpTouchActive = false; });
   document.addEventListener('contextmenu', (e) => {
     const el = lpTarget(e);
     if (!el) return;
-    if (e.target.closest && e.target.closest(MENU_SELECTOR)) return;   // 同上：图片走图片菜单
     e.preventDefault();
-    runLongPress(el);
+    lpFire(el, 'contextmenu');
   });
 
   /* ═══ 记录本归档（v1.9.0） ═══════════════════════════════
@@ -6047,7 +6782,7 @@ return `
       await api('/api/records/' + id, { method: 'PATCH', body: { pinned: to } });
       await refreshRecords();
       recRefreshView();            // 徽标跟着变（查看页里的「★ 置顶」）
-      const btn = $('#modal-layer [data-act="rec-pin-toggle"]');
+      const btn = $('[data-act="rec-pin-toggle"]');
       if (btn) {
         btn.textContent = to ? '★ 已置顶' : '☆ 置顶';
         btn.title = to ? '取消置顶后回到正常时间顺序' : '置顶后固定排在列表最前面';
@@ -6107,22 +6842,6 @@ return `
      否则最容易被投诉的就是「滑不动列表」。 */
   const calSwipe = { el: null, x: 0, y: 0, active: false };
 
-  function shiftMonth(which, delta) {
-    const cur = which === 'post' ? state.postCalCursor
-      : which === 'bill' ? state.billCalCursor : state.cursor;
-    cur.m += delta;
-    if (cur.m < 0) { cur.m = 11; cur.y--; }
-    if (cur.m > 11) { cur.m = 0; cur.y++; }
-    state.calAnim = delta > 0 ? 'left' : 'right';    // render() 消费一次后清空
-    if (which === 'bill') {
-      /* v4.9.0 需求 2：记账日历翻月 —— 新月份的聚合数据要先拉回来再画 */
-      state.billCalDay = '';
-      state.billCalDayBills = null;
-      refreshBillCalendar().then(render).catch(() => {});
-    }
-    render();
-  }
-
   document.addEventListener('touchstart', (e) => {
     const grid = e.target.closest ? e.target.closest('.cal-grid[data-cal]') : null;
     if (!grid || e.touches.length !== 1) return;
@@ -6151,7 +6870,8 @@ return `
     if (!t) return;
     const dx = t.clientX - x0;
     if (Math.abs(dx) < 50) return;                  // 位移太小当成误触
-    shiftMonth(grid.dataset.cal, dx < 0 ? 1 : -1);  // 往左滑 = 看下个月
+    /* v6.0.1：全站只剩首页一张月历，格子上左右滑统一翻它的月 */
+    homeShiftMonth(dx < 0 ? 1 : -1);                // 往左滑 = 看下个月
   });
   document.addEventListener('touchcancel', () => { calSwipe.el = null; calSwipe.active = false; });
 
@@ -6164,21 +6884,22 @@ return `
        想的是「翻这个组件」，不是「换页」。
      ★ 只监听 touch：桌面端仍用点击，避免鼠标拖拽误触发。
      ★ 纵向滚动优先：只有横向位移明显大于纵向（1.4 倍）才激活。 */
+  /* v6.0.2：六个页签都只剩一屏 —— 记录本的归档变成分类行里的一枚、
+     记账的明细与统计并进首屏，滑动就只是「换页签」。 */
   const SWIPE_TAB_PAGES = {
-    calendar: ['list', 'calendar'],
-    moments: ['feed', 'calendar'],
-    records: [false, true],
-    bills: ['chat', 'list', 'stats'],
+    home: [null],
+    calendar: [null],
+    moments: [null],
+    records: [null],
+    bills: [null],
     me: [null],
   };
-  const TAB_ORDER = ['calendar', 'moments', 'records', 'bills', 'me'];
+  const TAB_ORDER = ['home', 'calendar', 'moments', 'records', 'bills', 'me'];
   const swipeNav = { x: 0, y: 0, active: false, el: null };
 
-  function swipeValueOf(tab) {
-    if (tab === 'calendar') return state.todoView === 'calendar' ? 'calendar' : 'list';
-    if (tab === 'moments') return state.postView === 'calendar' ? 'calendar' : 'feed';
-    if (tab === 'records') return !!state.recShowArchived;
-    if (tab === 'bills') return ['list', 'stats'].includes(state.billView) ? state.billView : 'chat';
+  /** 当前页签在序列里的「子视图值」。v6.0.2 起每个页签只有一屏，恒为 null ——
+      留着这个函数是为了 swipeIndex() 的「按页签找位置」仍然成立。 */
+  function swipeValueOf() {
     return null;
   }
 
@@ -6214,27 +6935,11 @@ return `
     if (!page) return;
     state.swipeAnim = dir > 0 ? 'left' : 'right';
     state.tab = page.tab;
-    if (page.tab === 'calendar') {
-      state.todoView = page.value === 'calendar' ? 'calendar' : 'list';
-      render();
-    } else if (page.tab === 'moments') {
-      state.postView = page.value === 'calendar' ? 'calendar' : 'feed';
-      if (state.postView === 'calendar' && !state.postCalDay) state.postCalDay = todayKey();
-      render();
-    } else if (page.tab === 'records') {
-      const to = !!page.value;
-      if (to === !!state.recShowArchived) {
-        render();
-      } else {
-        state.recShowArchived = to;
-        state.recCategory = '全部';
-        refreshRecords().catch((err) => toast(err.message || '记录本加载失败', 'err'));
-      }
-    } else if (page.tab === 'bills') {
-      setBillView(page.value).catch((err) => toast(err.message || '记账加载失败', 'err'));
-    } else {
-      render();
-    }
+    /* v6.0.2：页签下已经没有子视图（归档成了分类、记账只剩一屏），
+       滑动就只是换页签一件事。离开时顺手关掉详情页，切回来是列表而不是半截。 */
+    if (state.tab !== 'moments') state.postViewId = 0;
+    if (state.tab !== 'records') recViewId = null;
+    render();
     markTabSeen(page.tab);
     syncNow({ silent: true, tabSwitch: page.tab });    // 左右滑动切页同理
   }
@@ -6720,27 +7425,6 @@ return `
     });
   }
 
-  async function saveImageToDevice(src) {
-    try {
-      const res = await fetch(assetUrl(src), { credentials: 'same-origin' });
-      if (!res.ok) throw new Error('图片下载失败');
-      const blob = await res.blob();
-      const m = /([\w.-]+)\.(jpe?g|png|webp|gif)$/i.exec(src);
-      const ext = m ? m[2].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
-      const d = new Date();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `图片-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      toast('图片已开始保存', 'ok');
-    } catch (err) {
-      toast(err.message || '保存失败', 'err');
-    }
-  }
-
   /* ═══ 待办表单 ═══════════════════════════════════════════ */
 
   /* v4.28.7：「时长」下拉已删除（需求原文「删除时长」）。
@@ -6828,10 +7512,16 @@ return `
     const n = (t.visibleTo || []).length;
     return n ? `指定 ${n} 人可见` : '仅自己可见';
   }
-  /** 徽章 HTML：与「指定可见成员」按钮同一把锁，全家可见时不渲染（与旧行为一致） */
-  function visBadgeHtml(t) {
+  /** 徽章 HTML：与「指定可见成员」按钮同一把锁，全家可见时不渲染（与旧行为一致）。
+      v6.8.1：移动端记录卡传 iconOnly=true —— 只留图标，文案移到 title/aria-label，
+      PC 与其它列表维持原样，屏幕阅读器也不会丢信息。 */
+  function visBadgeHtml(t, iconOnly) {
     const txt = visBadgeText(t);
-    return txt ? `<span class="badge priv"><span class="ico ico-vis-private" aria-hidden="true"></span>${esc(txt)}</span>` : '';
+    if (!txt) return '';
+    if (iconOnly) {
+      return `<span class="badge priv icon-only" title="${esc(txt)}" aria-label="${esc(txt)}"><span class="ico ico-vis-private" aria-hidden="true"></span></span>`;
+    }
+    return `<span class="badge priv"><span class="ico ico-vis-private" aria-hidden="true"></span>${esc(txt)}</span>`;
   }
 
   /**
@@ -7044,6 +7734,11 @@ return `
     /* v4.28.8：提醒时间不再在标签上写括号说明 —— 输入框里直接显示具体时刻
        （用户设过用他的，没设过用管理员的），来源由摘要那一句话交代。 */
     const tInfo = remindTimeInfo();
+    /* v6.0.5：一句话待办的默认提醒时间 = 下一个 10 分整点。
+       只在「新建 + 一句话 + 没有草稿」时覆盖 —— 草稿里的时间是人手动改过的，
+       每次打开都重置成整点等于把那次修改吞掉。详细模式仍用「我的默认提醒时间」
+       （那是用户自己在设置里定的，比凑整更有意义）。 */
+    if (!isEdit && !startDetail && !t._draftRestored) t.startTime = nextTenMinuteTime();
 
     openModal({
       title: isEdit ? '编辑待办' : '添加待办',
@@ -7088,20 +7783,21 @@ return `
           <span class="flab">备注</span>
         </label>
 
-        <!-- ⑤ 规则摘要：一句话模式下把自己的设置讲成一句话，不用展开也心里有数 -->
+        <!-- ⑤ 开始日期 + 提醒时间：v6.0.5 移出详细区，一句话待办也要能设。
+             「哪天、几点」是这条待办最基本的两个坐标 —— 藏进详细模式等于
+             逼着人先点一次「切换详细待办」才能改，而这两项恰恰是最常改的。 -->
+        <div class="time-row todo-date-row todo-when">
+          <label class="field field-sm"><span>开始日期</span>
+            <input type="date" data-mk="date" value="${esc(t.date || todayKey())}"></label>
+          <label class="field field-sm"><span>提醒时间</span>
+            <input type="time" data-mk="startTime" value="${esc(t.startTime || tInfo.time)}"></label>
+        </div>
+
+        <!-- ⑥ 规则摘要：一句话模式下把自己的设置讲成一句话，不用展开也心里有数 -->
         <div class="rule-line" id="todo-rule-line"></div>
 
-        <!-- ⑥ 详细区：日期 / 时间 / 重复 / 结束重复 / 重要程度 / 提醒类型 -->
+        <!-- ⑦ 详细区：重复 / 结束重复 / 提醒类型（v6.0.5 起不含日期时间、重要程度、提醒渠道） -->
         <div id="todo-detail"${startDetail ? '' : ' class="hidden"'}>
-          <!-- 开始日期与提醒时间并排：日期决定「哪天」，时间决定「几点提醒」。
-               v4.28.8：提醒时间**直接显示具体时刻** —— 用户自己设过就用他的，
-               没设过就用管理员的默认值；来源不再写成括号塞在标签里。 -->
-          <div class="time-row todo-date-row">
-            <label class="field field-sm"><span>开始日期</span>
-              <input type="date" data-mk="date" value="${esc(t.date || todayKey())}"></label>
-            <label class="field field-sm"><span>提醒时间</span>
-              <input type="time" data-mk="startTime" value="${esc(t.startTime || tInfo.time)}"></label>
-          </div>
           <!-- 重复与结束重复并排：一个决定「多久一次」，一个决定「何时收手」 -->
           <div class="time-row todo-date-row">
             <label class="field field-sm"><span>重复</span>
@@ -7184,25 +7880,18 @@ return `
             </div>
           </div>
 
-          <div class="field field-std"><span>重要程度</span>
-            <div class="segmented" data-act="prio-pick">
-              <button type="button" data-prio="low" class="${t.priority === 'low' ? 'on' : ''}">稍后</button>
-              <button type="button" data-prio="normal" class="${t.priority === 'normal' ? 'on' : ''}">普通</button>
-              <button type="button" data-prio="high" class="${t.priority === 'high' ? 'on' : ''}">重要</button>
-            </div>
-          </div>
-
-          <!-- 提醒渠道：v4.28.7 只读展示。单条待办不单独设通道 —— 全局已经有一套
-               「首选 + 兜底」，再给每条加一个开关只会变成第二个「我在哪设的」谜题。 -->
-          <div class="field"><span>提醒渠道</span>
-            <div class="field-hint" id="todo-channel-line">${esc(pushChannelSummary(state.me))}</div>
-          </div>
+          <!-- v6.0.5：重要程度与提醒渠道两块已下线。
+             单条待办不再分重要程度（列表角标、推送文案里的「重要程度」一并去掉），
+             提醒渠道本来只是全局设置的只读回显，留在表单里只是重复。 -->
         </div>`,
       foot: `
         ${isEdit ? `<button type="button" class="btn-danger btn-sm" data-act="todo-delete" data-id="${t.id}">删除</button>` : ''}
         <!-- v4.20.0（审查 W-9）：重复事项的「收尾」入口。
              重复事项本来就没有完成状态，没有这个按钮的话它只会永久留在库里每天提醒一次。 -->
-        ${isEdit && Repeat.rule(t) ? `<button type="button" class="btn-ghost btn-sm" data-act="todo-end-repeat" data-id="${t.id}">结束重复</button>` : ''}
+        ${isEdit && Repeat.rule(t) && !t.repeatEnded ? `<button type="button" class="btn-ghost btn-sm" data-act="todo-end-repeat" data-id="${t.id}">结束重复</button>` : ''}
+        <!-- v6.6.0 需求 8：结束之后它就进了「已完成」，恢复的入口只有这里 ——
+             没有这颗按钮，用户只能改结束条件来「骗」它重新开始。 -->
+        ${isEdit && Repeat.rule(t) && t.repeatEnded ? `<button type="button" class="btn-soft btn-sm" data-act="todo-resume-repeat" data-id="${t.id}">恢复重复</button>` : ''}
         <div class="spacer"></div>
         <!-- v4.28.10 需求 4：草稿保存状态（v4.28.15 起编辑态也有草稿，所以两种态都显示） -->
         <span class="draft-hint hidden" id="todo-draft-hint"></span>
@@ -7223,7 +7912,7 @@ return `
         layer.dataset.draftUpdatedAt = isEdit ? String(t.updatedAt || '') : '';
         if (isEdit && Number(t.recordId) > 0) layer.dataset.recordId = String(Number(t.recordId));
         layer.dataset.participants = JSON.stringify(Array.from(chosen));
-        layer.dataset.priority = t.priority;
+
         layer.dataset.visibility = t.visibility;
         layer.dataset.repeat = curRule || '';
         /* v4.28.7：视图模式。新建默认简洁（只填「做什么」），编辑默认详细（否则看不到已有设置） */
@@ -7297,7 +7986,9 @@ return `
              摘要必须按「保存后实际会怎样」来写 —— 否则会出现「摘要说只提醒一次、
              存进去却是每天重复」这种自相矛盾的说明。 */
           const simpleMode = layer.dataset.mode !== 'detail';
-          const rep = simpleMode ? 'daily' : (layer.dataset.repeat || '');
+          /* v6.0.5：一句话待办不再默认「每天重复」—— 一句话速记的多半是一次性的事，
+             天天提醒反而变成噪音。要重复就切详细待办。 */
+          const rep = simpleMode ? '' : (layer.dataset.repeat || '');
           const m = simpleMode ? 'system' : (val('remindMode') || 'system');
 
           /* 日期：详细模式读输入框；一句话模式走「今天 / 已选中的那天」 */
@@ -7312,8 +8003,8 @@ return `
                   : `${dObj.getUTCMonth() + 1}月${dObj.getUTCDate()}日`;
 
           /* 时间 + 它的来源：用户自己设过 → 本条设定；没设过 → 我的默认 / 管理员默认。
-             一句话模式不提交 startTime（保存时走默认时刻），所以摘要也必须按「默认」写。 */
-          const rawTime = simpleMode ? '' : val('startTime');
+             v6.0.5：一句话模式也提交 startTime（表单里就能改），所以两种模式同口径。 */
+          const rawTime = val('startTime');
           const timeVal = rawTime || tInfo.time;
           const timeSrc = rawTime
             ? '本条设定'
@@ -7350,19 +8041,17 @@ return `
             const f = PUSH_LABEL[pushFallbackOf(state.me)] || '';
             return f && f !== p ? `${p}（兜底 ${f}）` : p;
           })();
-          const prio = layer.dataset.priority || 'normal';
-          const prioText = prio === 'high' ? '重要' : prio === 'low' ? '稍后' : '普通';
 
           /* 按需求给的范本组织：
              「本条待办将在<设定日期>，<提醒时间>推送，<是否催办>，<重复规则>，
                 通过<提醒渠道><提醒方式>推送<参与人物>」
-             重要程度不是「会不会推送」的一部分，跟在句末单独说一句。 */
+             v6.0.5：重要程度已下线，句末不再带它。 */
           const sentence = m === 'none'
-            ? `本条待办设定在${dateText}，不会推送提醒；${ruleText}，重要程度「${prioText}」。`
+            ? `本条待办设定在${dateText}，不会推送提醒；${ruleText}。`
             : `本条待办将在${dateText}，${timeVal}（${timeSrc}）推送，${urgeText}，${ruleText}，`
               + (who
-                ? `通过${channel}${wayText}，推送给${who}，重要程度「${prioText}」。`
-                : `通过${channel}${wayText}，但还没选参与人（不会真的发出），重要程度「${prioText}」。`);
+                ? `通过${channel}${wayText}，推送给${who}。`
+                : `通过${channel}${wayText}，但还没选参与人（不会真的发出）。`);
           box.textContent = sentence;
         };
 
@@ -7450,32 +8139,26 @@ return `
           if (btn) btn.textContent = detail ? '切换一句话待办' : '切换详细待办';
         };
 
-        /* v4.28.7：切回「一句话待办」= 清空详细内容，只留待办事项。
-           直接清空会有「手滑丢掉半屏」的风险，所以只有真的填过东西才弹确认，
-           并且**保留标题**（它是这条待办本身，不是设置项）。
-           v4.28.8：判断「填过东西」要排除掉刚补进去的默认值 ——
-           日期=今天、时间=默认时刻只说明「没改过」，不算用户输入，
-           否则每次切回都会弹一次确认，把确认框变成噪音。 */
+        /* v6.0.5：切回「一句话待办」= 只保留「待办事项 / 备注 / 开始日期 / 提醒时间」，
+           其余（重复、结束重复、提醒类型、催促与提前量、参与人、记录本来源）全部清空。
+           ★ 备注和日期时间现在是**保留项**，不再算「会丢东西」——
+             旧版把它们一起清掉，所以那时要把备注非空也算进 touched。 */
         const toSimple = () => {
           const ps = modalParticipants();
-          const dateTouched = !!val('date') && val('date') !== todayKey();
-          const timeTouched = !!val('startTime') && val('startTime') !== tInfo.time;
-          const touched = dateTouched || timeTouched || !!val('note').trim()
-            || !!layer.dataset.repeat || !!val('repeatEndDate')
-            || (ps.length > 1 || (ps.length === 1 && ps[0] !== myName))
-            || (layer.dataset.priority || 'normal') !== 'normal';
-          if (touched && !window.confirm('切换后只保留「待办事项」，日期、提醒、重复、备注、参与人、重要程度都会清空，按一句话待办处理（默认今天起、每天提醒）。继续吗？')) return;
-          ['date', 'startTime', 'note', 'endDate', 'repeatEndDate'].forEach((k) => {
-            const el = $mk(k); if (el) el.value = '';
-          });
+          const touched = !!layer.dataset.repeat || !!val('repeatEndDate')
+            || (val('repeatEndMode') || 'never') !== 'never'
+            || (val('remindMode') || 'system') !== 'system'
+            || (Number(layer.dataset.recordId) || 0) > 0
+            || (ps.length > 1 || (ps.length === 1 && ps[0] !== myName));
+          if (touched && !window.confirm('切换后只保留「待办事项、备注、开始日期、提醒时间」，重复、提醒类型、参与人会清空。继续吗？')) return;
+          const rw = layer.querySelector('#todo-record-wrap');
+          if (rw) { rw.classList.add('hidden'); rw.innerHTML = ''; }
+          layer.dataset.recordId = '0';
           const cnt = $mk('repeatEndCount'); if (cnt) cnt.value = '10';
           const rep = $mk('repeat'); if (rep) rep.value = '';
           const rem = $mk('remindMode'); if (rem) rem.value = 'system';
           const remEnd = $mk('repeatEndMode'); if (remEnd) remEnd.value = 'never';
           layer.dataset.repeat = '';
-          layer.querySelectorAll('[data-act="prio-pick"] button')
-            .forEach((b) => b.classList.toggle('on', b.dataset.prio === 'normal'));
-          layer.dataset.priority = 'normal';
           setModalParticipants(myName ? [myName] : []);
           layer.dataset.mode = 'simple';
           syncRepeatEnd(); syncRemind(); syncMode(); syncRuleLine();
@@ -7538,8 +8221,8 @@ return `
             syncMode(); syncRepeatEnd(); syncRuleLine();
             return;
           }
-          /* 参与人 / 重要程度由全局委托改 dataset，这里延后一拍同步摘要 */
-          if (tgt.closest('[data-act="part-toggle"]') || tgt.closest('[data-act="prio-pick"]')) {
+          /* 参与人由全局委托改 dataset，这里延后一拍同步摘要 */
+          if (tgt.closest('[data-act="part-toggle"]')) {
             setTimeout(syncRuleLine, 0);
             setTimeout(draftTouch, 0);
             return;
@@ -7593,10 +8276,11 @@ return `
     /* v5.0.9（第 4 项）：连点保护 —— 上一击还在飞就直接忽略这一次，
        否则卡顿时用户多点一下就会多出一条待办。 */
     if (isSubmitting('todo-save')) return;
-    /* v4.28.7：简洁模式 = 一句话待办。它只提交标题，其余走「今天起、每天提醒」的默认，
-       与服务端 / 微信那边的 quick 语义完全一致。 */
+    /* v4.28.7：简洁模式 = 一句话待办。
+       v6.0.5：一句话待办现在也带「开始日期 / 提醒时间 / 备注」，提交口径与详细一致，
+       只是不提交重复（默认一次性提醒）。quick 标记仍由下面单独发。 */
     const simple = layer.dataset.mode !== 'detail';
-    const startTime = simple ? '' : modalValue('startTime');
+    const startTime = modalValue('startTime');
     /* v4.12.0：提醒类型是一个下拉，但要落成库里的两列（remind 布尔 + urge_minutes 数字）。
          system → remind=1, urge=0
          urge   → remind=1, urge=N
@@ -7634,7 +8318,8 @@ return `
     const repEndDate = repMode === 'date' ? modalValue('repeatEndDate') : '';
     const repEndCount = repMode === 'count'
       ? Math.min(99, Math.max(1, Math.round(Number(modalValue('repeatEndCount')) || 10))) : 0;
-    const repeat = simple ? 'daily' : (layer.dataset.repeat || '');
+    /* v6.0.5：一句话待办默认「不重复」—— 一句话速记多为一次性的事。 */
+    const repeat = simple ? '' : (layer.dataset.repeat || '');
     // 不再提交 location：界面上已经没有这个字段，服务端保留旧值不动
     // （数据库里那列留着，是为了老数据不丢、回滚旧版本也安全）
     const body = {
@@ -7642,7 +8327,7 @@ return `
          但标题是一行文本，换行到了列表里会被 CSS 折叠成看不见的空隙。
          保存前把换行压成空格，所见即所得。 */
       title: modalValue('title').replace(/\s*\n+\s*/g, ' ').trim(),
-      date: simple ? (modalValue('date') || state.selected || todayKey()) : modalValue('date'),
+      date: modalValue('date') || state.selected || todayKey(),
       /* v4.28.8：跨天「结束日期」已从表单删除。界面不给的字段就明确提交空串，
          否则老数据里那个看不见的结束日期会一直生效。 */
       endDate: '',
@@ -7650,9 +8335,11 @@ return `
       /* v4.28.7：界面上已经没有「时长 / 结束时间」，明确提交空串把旧值清掉 ——
          不传的话服务端会保留原值，于是列表里会出现一个「看不见却还在」的结束时间。 */
       endTime: '',
-      note: simple ? '' : modalValue('note').trim(),
+      note: modalValue('note').trim(),
       participants: modalParticipants(),
-      priority: simple ? 'normal' : (layer.dataset.priority || 'normal'),
+      /* v6.0.5：重要程度已从表单下线 —— 一律落成「普通」，
+         同时把老数据里的 high/low 清掉（用户要求「连标记一起清」）。 */
+      priority: 'normal',
       repeat,
       quick: simple ? true : undefined,
       remind: remindOn,
@@ -7765,6 +8452,10 @@ return `
         real.nextRemindKey = out.todo.nextRemindKey;
         real.nextOccurrence = out.todo.nextOccurrence;
       }
+      /* v6.6.0 需求 8：重复事项勾掉今天之后会离开主列表 —— 它没有消失，是回到
+         「周期提醒」那份清单里了。这里顺手把那张卡展开，让「它去哪了」当场可见，
+         否则用户只看到一条待办凭空少了一行。只在**勾上**时展开，取消勾选不动。 */
+      if (real && real.doneToday && (real.repeat || real.repeatRule)) state.repeatOpen = true;
       render();
       return true;
     } catch (err) {
@@ -8085,7 +8776,6 @@ return `
       reports: out.reports || null,
     };
     state.billStats = out.stats || null;
-    state.billStatsLoaded = true;
     // v4.0.0 需求 2：我的快捷短语（服务端按人存）
     if (Array.isArray(out.quick) && out.quick.length) state.billQuick = out.quick;
     if (out.reports && out.reports.dailyTime) state.billDailyTime = out.reports.dailyTime;
@@ -8095,6 +8785,12 @@ return `
 
   async function refreshBillList() {
     const qs = new URLSearchParams();
+    /* v6.0.2：明细就是「本月明细」—— 只拉本月 1 号到今天。
+       limit 拉到 500（默认 200）：一天记十来笔的家庭，一个月就可能超过 200 条，
+       抽屉里少几笔比多几个字节难解释得多。 */
+    qs.set('from', todayKey().slice(0, 8) + '01');
+    qs.set('to', todayKey());
+    qs.set('limit', '500');
     if (state.billScope === 'mine') qs.set('scope', 'mine');
     if (state.billKind) qs.set('kind', state.billKind);
     if (state.billCategory && state.billCategory !== '全部') qs.set('category', state.billCategory);
@@ -8239,15 +8935,22 @@ return `
     setSync('busy');
     const job = (async () => {
       try {
-        if (state.tab === 'calendar') await refreshTodos({ incremental: !!o.poll });
+        if (state.tab === 'home') {
+          /* 首页要看三家的数据：待办 / 动态 / 本月账目 + 选中日明细。
+             四者互不依赖，并行发 —— 弱网下差距就是一个 RTT 变四个。 */
+          await Promise.all([
+            refreshTodos({ incremental: !!o.poll }), refreshPosts(),
+            refreshHomeMonth(), refreshHomeDay(),
+          ]);
+          render();
+        } else if (state.tab === 'calendar') await refreshTodos({ incremental: !!o.poll });
         else if (state.tab === 'moments') await refreshPosts();
         else if (state.tab === 'records') await refreshRecords();
         else if (state.tab === 'bills') {
           /* v5.1.1：四个接口互不依赖，并行发 —— 弱网下的差距就是一个 RTT 变四个 RTT */
           await Promise.all([
             refreshBills(), refreshBillList(), refreshBillChat(), refreshBillServerDrafts(),
-            state.billView === 'cal' ? refreshBillCalendar() : null,
-          ].filter(Boolean));
+          ]);
           render();
         } else if (state.tab === 'me') {
           /* v5.1.1：按新鲜度取，不再每轮把「几分钟都不会变」的一起拉一遍。
@@ -8411,6 +9114,9 @@ return `
     refreshAvatarMap();
     showScreen('app');
     refreshAppName();
+    /* v6.0.2：进应用先压一条历史记录 —— 有了这一条，边缘划动 / 返回键的第一次后退
+       才是「应用内退一层」而不是「离开网页」（原因见 back-stack 那段注释）。 */
+    if (!navDepth) pushNavState();
     try {
       // v2.0.0：refreshPrefs 对所有人都跑 —— 「我的 → 通知设置」是全家人都有的入口，
       // 不进这个列表的话第一次点进「我的」会看到一片「加载中」。
@@ -8419,6 +9125,10 @@ return `
          它们的取值来自 /api/bills/bootstrap，所以首屏就得拉一次，
          否则第一次点进「我的」会看到「还没有设置预算」这种假空态。 */
       jobs.push(refreshBills().catch(() => { /* 记账数据拉不到不该挡住整个首屏 */ }));
+      /* v6.0.1：首屏就是首页日历，当月账目聚合与选中日的明细必须跟其它数据一起到 ——
+         晚一步就是「格子里没有账目圆点、支出显示 ¥0.00」的一瞬间，很难解释。 */
+      jobs.push(refreshHomeMonth().catch(() => { /* 账目拉不到不该挡住整个首屏 */ }));
+      jobs.push(refreshHomeDay().catch(() => {}));
       if (user.is_admin) { jobs.push(refreshSettings()); jobs.push(refreshWecom()); }
       jobs.push(refreshSystemStatus());
       await Promise.all(jobs);
@@ -8682,6 +9392,9 @@ return `
     const btn = e.target.closest('[data-tab]');
     if (!btn) return;
     state.tab = btn.dataset.tab;
+    /* v6.0.1：离开时关掉详情页 —— 再切回来应该是列表，而不是「上次看到一半的那条」 */
+    if (state.tab !== 'moments') state.postViewId = 0;
+    if (state.tab !== 'records') recViewId = null;
     render();
     // 点进某个版块就算「看过它了」→ 立刻灭掉它自己的红点（先本地生效，再异步落库）
     markTabSeen(state.tab);
@@ -8689,7 +9402,158 @@ return `
   });
 
   /* v5.1.1：手动刷新是「我就要现在看到」，走 force —— 节流与「正在飞」都让路。 */
-  $('#btn-refresh').addEventListener('click', () => syncNow({ force: true }));
+  /* v6.0.1：顶栏整条撤掉，手动刷新按钮随之消失。刷新仍有三条自动通路：
+     切页签 / 回到前台 / 网络恢复，另外还有轮询兜底 —— 不需要一颗常驻按钮。
+     这里保留守卫而不是直接删，是因为老页面（缓存里的 index.html）可能还带着这颗按钮。 */
+  /* v6.0.1：顶栏撤掉之后，手动刷新改成一个显式入口 window.fhSync()。
+     三条自动通路（切页签 / 回到前台 / 网络恢复）与轮询都还在，这里只是给
+     「我就要现在拉一次」留一个明确可调的地方 —— 控制台、书签脚本、自测脚本都走它。 */
+  window.fhSync = (force) => syncNow({ force: force !== false });
+
+  /* v6.0.5 需求 2：点搜索框以外的任何地方就收起搜索框。
+     · 用 click 而不是 pointerdown：那条路会在「按下」时就重绘，
+       点击目标在按下与抬起之间被换掉，click 不会触发 —— 表现是「点一下没反应」。
+     · 点放大镜自己不算「外面」（它有自己的开合逻辑）。
+     · 弹窗里的点击一律不管：弹窗是另一层。更关键的是「点遮罩关弹窗」——
+       那一刻判断 document.getElementById('modal-layer') 时它可能刚被移除，
+       于是把背后的搜索词一起清了，列表重绘，弹窗里的操作对象也跟着失效。
+       所以看的是**点击目标**在不在弹窗层里，而不是「此刻有没有弹窗」。 */
+  document.addEventListener('click', (ev) => {
+    const cfg = APP_SEARCH[state.tab];
+    if (!cfg || !state[cfg.flag]) return;
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    if (t.closest('.modal-layer')) return;
+    if (t.closest('.search-bar') || t.closest('[data-act="app-search"]')) return;
+    /* v5.2.0：点在可操作元素上（搜索结果卡片 / 列表行 / 按钮）时**不收起**。
+       原来这一下会先清词重绘，把被点的节点连同事件目标一起换掉，
+       紧随其后的点击分发拿到的就是脱离文档的旧节点 —— 表现成「搜索结果点了没反应」。
+       只有真的点在空白处才收起。 */
+    if (t.closest('[data-act]')) return;
+    collapseAppSearch();
+  });
+
+  /* ═══ v6.0.2：接管「返回」 ══════════════════════════════════
+     手机浏览器的边缘划动、Android 的返回键，本质都是**浏览器后退**。
+     应用内原来只有一屏（弹窗、详情、别的页签都不进历史），后退就一步跨出页面 ——
+     这就是「侧边划进来变成整个网页关闭」的由来。
+     现在给每一层压一条历史记录：关弹窗 → 关抽屉 → 退详情 → 回首页签，
+     每吃下一次后退就再压一条，只有退无可退时才放行（否则用户会被锁死在页面里）。 */
+  let navDepth = 0;
+  function pushNavState() {
+    try {
+      navDepth++;
+      history.pushState({ fh: navDepth }, '');
+    } catch (e) {
+      /* 隐私模式 / 老 WebView 里 history 可能不可用：退化成没有，至少不影响页面本身 */
+    }
+  }
+
+  /** 应用内退一层。返回 true = 这次后退被吃掉（调用方负责再压一条回去） */
+  function popOneLayer() {
+    if (document.querySelector('#modal-root .modal-layer')) { closeModal(); return true; }
+    if (document.querySelector('#lightbox')) { closeLightbox(); return true; }
+    if (state.billSheetOpen) { state.billSheetOpen = false; render(); return true; }
+    if (state.postViewId) { state.postViewId = 0; render(); return true; }
+    if (recViewId != null) { recViewId = null; render(); return true; }
+    if (state.homePostId) { state.homePostId = 0; render(); return true; }
+    if (state.tab !== 'home') {
+      state.tab = 'home';
+      render();
+      markTabSeen('home');
+      return true;
+    }
+    return false;
+  }
+
+  /* ★ v6.8.0 需求 5：退无可退时给出一条**常驻确认条**（不是一闪而过的 toast），
+     写明「再划一次才关闭」。用户点「取消」就收掉；只有真的再划一次才放行。
+     口径仍是每划一次只退一层，确认条只在首页这一层出现。 */
+  let exitGuardEl = null;
+  let exitGuardOn = false;
+  /* 应用层已经确认过要离开（确认条上再划一次）时，别再弹浏览器原生 dialog */
+  let allowLeave = false;
+  function hideExitGuard() {
+    exitGuardOn = false;
+    if (exitGuardEl) exitGuardEl.classList.remove('show');
+  }
+  function showExitGuard() {
+    if (!exitGuardEl) {
+      exitGuardEl = document.createElement('div');
+      exitGuardEl.id = 'exit-guard';
+      exitGuardEl.setAttribute('role', 'alertdialog');
+      exitGuardEl.innerHTML = '<span>要关闭页面吗？从屏幕边缘再划入一次确认关闭。</span>'
+        + '<button type="button" data-act="exit-guard-cancel">取消</button>';
+      exitGuardEl.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('[data-act="exit-guard-cancel"]')) hideExitGuard();
+      });
+      if (document.body) document.body.appendChild(exitGuardEl);
+    }
+    if (!exitGuardEl) return;
+    exitGuardEl.classList.add('show');
+    exitGuardOn = true;
+  }
+  window.addEventListener('popstate', () => {
+    if (popOneLayer()) { pushNavState(); hideExitGuard(); return; }
+    if (exitGuardOn) { allowLeave = true; history.back(); return; }
+    showExitGuard();
+    pushNavState();
+  });
+
+  const btnRefresh = $('#btn-refresh');
+  if (btnRefresh) btnRefresh.addEventListener('click', () => syncNow({ force: true }));
+
+  /* v6.5.0：筛选行在 PC 端属于顶栏、在窄屏属于页面 —— 跨过 1024 这一下必须**整页重绘**，
+     否则会留下「顶栏有、页面也有一份」或者两边都没有。清掉指纹 = 强制重新渲染。 */
+  /* v6.5.0：表情面板「点一下出现、点别的地方自动消失」。
+     ★ 三处面板（发布页 / 编辑页 / 评论区）各查各的目标，不用一个全局开关：
+       评论区的面板是动态插进表单的，发布页的是渲染出来的，生命周期不一样。
+     ★ 点面板内部不算「别的地方」—— 否则选一个表情门就关了，等于只能点一次。 */
+  document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    if (state.composeEmoji && !t.closest('#compose-emoji-box') && !t.closest('[data-act="compose-emoji"]')) {
+      state.composeEmoji = false;
+      const b = document.querySelector('[data-act="compose-emoji"]');
+      if (b) b.classList.remove('on');
+      paintCompose();
+    }
+    if (state.postEditEmoji && !t.closest('#post-edit-emoji-box') && !t.closest('[data-act="post-edit-emoji"]')) {
+      state.postEditEmoji = false;
+      const b = document.querySelector('[data-act="post-edit-emoji"]');
+      if (b) b.classList.remove('on');
+      const box = document.querySelector('#post-edit-emoji-box');
+      if (box) box.innerHTML = '';
+    }
+    if (!t.closest('.emoji-panel') && !t.closest('[data-act="emoji-toggle"]')) {
+      $$('.emoji-panel').forEach((p) => { if (!p.closest('#compose-emoji-box') && !p.closest('#post-edit-emoji-box')) p.remove(); });
+    }
+  });
+
+  /* v6.5.0：窗口尺寸变了（手机横竖屏、拖动窗口）胶囊的坐标要重算，但不该播动画 */
+  let tabInkResizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(tabInkResizeTimer);
+    tabInkResizeTimer = setTimeout(() => moveTabInk(false), 120);
+  });
+
+  if (typeof window.matchMedia === 'function') {
+    const wideMq = window.matchMedia('(min-width: 1024px)');
+    const onWideChange = () => {
+      state.sig = {};
+      topbarFilterSig = null;
+      paintTopbarFilters(true);
+      if (state.me) render();
+    };
+    if (wideMq.addEventListener) wideMq.addEventListener('change', onWideChange);
+    else if (wideMq.addListener) wideMq.addListener(onWideChange);
+
+    /* v6.8.2：动态分列数跟着 700px 断点走，跨过去要重排一次（列容器是 JS 建的） */
+    const midMq = window.matchMedia('(min-width: 700px)');
+    const onMidChange = () => { if (state.me) render(); };
+    if (midMq.addEventListener) midMq.addEventListener('change', onMidChange);
+    else if (midMq.addListener) midMq.addListener(onMidChange);
+  }
 
   document.addEventListener('visibilitychange', () => {
     if (!state.me) return;
@@ -8755,10 +9619,6 @@ return `
   }, true);
 
   document.addEventListener('click', async (e) => {
-    // 图片菜单开着时，点菜单以外任意位置先收起
-    const openMenu = $('#img-menu');
-    if (openMenu && !e.target.closest('#img-menu')) closeImgMenu();
-
     const el = e.target.closest('[data-act]');
     /* v4.23.0 需求 3：动态右下角「⋯」菜单 —— 点菜单与按钮以外的任何地方先收起。
        若这一下点的是别的动作，那次动作自己会 render，菜单随之消失；
@@ -8778,64 +9638,50 @@ return `
       case 'fp-send': await sendForgotCode(); break;
       case 'fp-reset': await submitForgotReset(); break;
       /* 日历导航 */
-      case 'cal-prev': {
-        state.cursor.m = state.cursor.m - 1;
-        if (state.cursor.m < 0) { state.cursor.m = 11; state.cursor.y--; }
-        render(); break;
-      }
-      case 'cal-next': {
-        state.cursor.m = state.cursor.m + 1;
-        if (state.cursor.m > 11) { state.cursor.m = 0; state.cursor.y++; }
-        render(); break;
-      }
-      case 'cal-today': {
-        const n = new Date();
-        state.cursor = { y: n.getFullYear(), m: n.getMonth() };
-        state.selected = todayKey();
-        render(); break;
-      }
+      /* v6.0.1：这三颗按钮现在只服务首页日历（三处旧日历已撤） */
+      case 'cal-prev': homeShiftMonth(-1); break;
+      case 'cal-next': homeShiftMonth(1); break;
+      case 'cal-today': homeToday(); break;
       /* v4.3.3 需求 7：点左上角年月 → 自定义年月日跳转 */
       case 'cal-jump': {
         const cur = state.cursor;
-        openDateJump('todo', cur.y, cur.m + 1, Number(String(state.selected || '').slice(8, 10)) || 1);
-        break;
-      }
-      case 'post-cal-jump': {
-        const cur = state.postCalCursor;
-        const sel = String(state.postCalDay || todayKey());
-        openDateJump('post', cur.y, cur.m + 1, Number(sel.slice(8, 10)) || 1);
+        openDateJump('home', cur.y, cur.m + 1, Number(String(state.selected || '').slice(8, 10)) || 1);
         break;
       }
       case 'date-jump-ok':
-        applyDateJump(['post', 'bill'].indexOf(el.dataset.kind) >= 0 ? el.dataset.kind : 'todo');
+        applyDateJump(el.dataset.kind === 'home' ? 'home' : 'todo');
         break;
-      /* v4.9.0 需求 2：记账日历的翻月 / 回今天 / 跳转 / 点某天 */
-      case 'bill-cal-prev': shiftMonth('bill', -1); break;
-      case 'bill-cal-next': shiftMonth('bill', 1); break;
-      case 'bill-cal-today': {
-        const now = new Date();
-        state.billCalCursor = { y: now.getFullYear(), m: now.getMonth() };
-        state.billCalDay = '';
-        state.billCalDayBills = null;
-        await refreshBillCalendar();
+      /* 首页日历：点某一天 → 换成那一天的聚合 */
+      case 'pick-date': homePickDate(el.dataset.date); break;
+      /* 当天聚合里点开一条动态 → 就地换成动态详情 */
+      case 'home-post-open': {
+        const pid = Number(el.dataset.id);
+        if (!state.posts.some((x) => x.id === pid)) break;
+        state.homePostId = pid;
+        state.postMenu = 0;
+        state.postOpen = Object.assign({}, state.postOpen, { [pid]: Object.assign({}, state.postOpen[pid], { comments: true }) });
         render();
+        const sc = $('#main');
+        if (sc) sc.scrollTop = 0;
         break;
       }
-      case 'bill-cal-jump': {
-        const bc = state.billCalCursor || { y: new Date().getFullYear(), m: new Date().getMonth() };
-        openDateJump('bill', bc.y, bc.m + 1, Number(String(state.billCalDay || '').slice(8, 10)) || 1);
+      case 'home-post-close': {
+        const sc = $('#main');
+        state.homePostId = 0;
+        state.postMenu = 0;
+        render();
+        if (sc) sc.scrollTop = 0;
         break;
       }
-      case 'bill-cal-pick': await refreshBillCalDay(el.dataset.date); break;
-      case 'bill-cal-close':
-        state.billCalDay = '';
-        state.billCalDayBills = null;
+      /* 当天聚合里的账：直接开那笔账的编辑弹窗（就地改，不跳页） */
+      case 'home-bill-open': openBillEdit(Number(el.dataset.id)); break;
+      case 'home-goto-bills': {
+        state.tab = 'bills';
         render();
+        markTabSeen('bills');
+        syncNow({ silent: true, tabSwitch: 'bills' });
         break;
-      case 'pick-date':
-        state.selected = el.dataset.date;
-        render();
-        break;
+      }
 
       /* 待办 */
       case 'todo-new': state.selected = el.dataset.date || state.selected; await openTodoForm(null); break;
@@ -8892,7 +9738,7 @@ return `
          不给一个收尾入口的话它会永久留在库里每天提醒一次（v4.19 起一句话待办
          默认每天重复，这一条就成了必须）。服务端负责清 repeat_rule 并标记完成。 */
       case 'todo-end-repeat': {
-        if (!window.confirm('结束这条重复提醒吗？\n结束后不再按周期提醒，但它会留在「周期提醒」里并标上「已结束」，随时可以点开重新打开。')) return;
+        if (!window.confirm('结束这条重复提醒吗？\n结束后不再按周期提醒，这条会移到「已完成」列表；想恢复就点开它按「恢复重复」。')) return;
         try {
           await api(`/api/todos/${id}/end-repeat`, { method: 'POST' });
           /* v4.28.15：结束重复 = 表单里那些改动已经落库，草稿一律作废 */
@@ -8902,6 +9748,19 @@ return `
           closeModal();
           await refreshTodos();
           toast('已结束重复提醒', 'ok');
+        } catch (err) { toast(err.message || '操作失败', 'err'); }
+        break;
+      }
+      /* v6.6.0 需求 8：恢复一条已结束的重复系列（规则与结束条件原样保留） */
+      case 'todo-resume-repeat': {
+        try {
+          await api(`/api/todos/${id}/resume-repeat`, { method: 'POST' });
+          const lay = $('#modal-layer');
+          if (lay) lay.dataset.todoCommitted = '1';
+          dropDraft(editDraftKey('todo', id));
+          closeModal();
+          await refreshTodos();
+          toast('已恢复，按原规则继续提醒', 'ok');
         } catch (err) { toast(err.message || '操作失败', 'err'); }
         break;
       }
@@ -8922,7 +9781,6 @@ return `
         setModalParticipants(list);
         break;
       }
-      case 'prio-pick': break;
       case 'vis-pick': break;
       /* v4.28.2：「指定可见成员」里逐个勾选。勾完立刻同步参与人候选的可用状态。 */
       case 'vis-member': {
@@ -8945,6 +9803,16 @@ return `
         break;
       }
       case 'compose-emoji-pick': await insertComposeEmoji(el.dataset.emoji || ''); break;
+      /* v6.5.0：编辑动态的表情面板（点一下出现、点别处收起，见下面的全局监听） */
+      case 'post-edit-emoji': {
+        state.postEditEmoji = !state.postEditEmoji;
+        const eb = document.querySelector('[data-act="post-edit-emoji"]');
+        if (eb) eb.classList.toggle('on', state.postEditEmoji);
+        const box = document.querySelector('#post-edit-emoji-box');
+        if (box) box.innerHTML = postEditEmojiHtml();
+        break;
+      }
+      case 'post-edit-emoji-pick': insertPostEditEmoji(el.dataset.emoji || ''); break;
       /* v2.0.0 需求 4：「发帖」面板。
          v4.28.9 需求 6：不再是页面里展开 / 收起，而是打开一个表单弹窗。
          草稿存在 state.compose 里，所以「关掉弹窗」与「收起面板」一样安全。 */
@@ -9021,20 +9889,6 @@ return `
         toast('草稿已丢弃', 'ok');
         break;
       }
-      /* 动态「按日历看」（v1.9.0） */
-      case 'post-pick-date':
-        state.postCalDay = el.dataset.date;
-        render();
-        break;
-      case 'post-cal-prev': shiftMonth('post', -1); break;
-      case 'post-cal-next': shiftMonth('post', 1); break;
-      case 'post-cal-today': {
-        const n = new Date();
-        state.postCalCursor = { y: n.getFullYear(), m: n.getMonth() };
-        state.postCalDay = todayKey();
-        render();
-        break;
-      }
       /* 动态共创（v1.9.0） */
       case 'contrib-add': {
         state.postMenu = 0;   // v4.23.0：从菜单进来，先收起菜单再开弹窗
@@ -9088,9 +9942,6 @@ return `
         } catch (err) { toast(err.message, 'err'); }
         break;
       }
-      /* 记录本：归档视图切换（v1.9.0） */
-      case 'rec-arch-view': break;      // 由分段控件处理器负责
-      case 'post-view': break;          // 同上
       /* v4.28.2 的动态发布区「全家可见 / 指定可见成员」两档按钮，
          v4.28.9 需求 6 起换成和待办 / 记录本同一套 `vis-pick` 控件 ——
          compose-vis / compose-vis-member 两个动作随之移除（不再有入口）。 */
@@ -9146,6 +9997,7 @@ return `
         try {
           dropDraft(editDraftKey('post', id));   // v4.28.15：动态没了，编辑草稿也作废
           await api('/api/posts/' + id, { method: 'DELETE' });
+          if (Number(state.postViewId) === Number(id)) state.postViewId = 0;   // v6.0.1
           await refreshPosts();
           toast('已删除', 'ok');
         } catch (err) { toast(err.message, 'err'); }
@@ -9248,24 +10100,6 @@ return `
         render();
         break;
       }
-      /* v4.28.7：放大镜开关搜索框。收起来时顺手清空关键词 ——
-         否则会出现「看不见搜索框、列表却还是被过滤过的」这种没法自解释的状态。 */
-      case 'todo-search-toggle': {
-        state.todoSearchOpen = !state.todoSearchOpen;
-        if (!state.todoSearchOpen) {
-          state.todoQuery = '';
-          state.todoShown = state.todoPageSize;
-          state.repeatOpen = false;
-        }
-        render();
-        if (state.todoSearchOpen) {
-          setTimeout(() => {
-            const inp = document.querySelector('[data-act="todo-search"]');
-            if (inp) inp.focus();
-          }, 30);
-        }
-        break;
-      }
       case 'todo-q-clear': {
         clearSearchInput('todo-search');
         state.todoQuery = '';
@@ -9313,22 +10147,6 @@ return `
         }
         break;
       }
-      /* v4.28.9 需求 6：动态页的放大镜（标签行最右），行为与上面两个完全一致。 */
-      case 'post-search-toggle': {
-        state.postSearchOpen = !state.postSearchOpen;
-        if (!state.postSearchOpen) {
-          state.postQuery = '';
-          clearSearchInput('post-query');
-        }
-        render();
-        if (state.postSearchOpen) {
-          setTimeout(() => {
-            const inp = document.querySelector('[data-act="post-query"]');
-            if (inp) inp.focus();
-          }, 30);
-        }
-        break;
-      }
       // 点图片：连同它所在的图组一起打开，进入灯箱后即可左右切换
       case 'img-view': openLightbox(el.dataset.src || el.getAttribute('src') || '', galleryOf(el)); break;
       /* v4.6.0 需求 4：移动端那层封面图被点 → 直接开播。
@@ -9342,15 +10160,6 @@ return `
       case 'lb-close': closeLightbox(); break;
       case 'lb-prev': lbStep(-1); break;
       case 'lb-next': lbStep(1); break;
-      case 'img-menu-view': {
-        const gal = parseGallery(el.closest('#img-menu') ? el.closest('#img-menu').getAttribute('data-gal') : '');
-        closeImgMenu();
-        openLightbox(el.dataset.src || '', gal);
-        break;
-      }
-      case 'img-menu-save': closeImgMenu(); saveImageToDevice(el.dataset.src || ''); break;
-      case 'img-menu-cancel': closeImgMenu(); break;
-      case 'rec-img-add': { const f = $('#rec-file'); if (f) f.click(); break; }
       case 'rec-att-add': { const f = $('#rec-att-file'); if (f) f.click(); break; }
       case 'rec-att-del': {
         const layer = $('#modal-layer');
@@ -9564,6 +10373,33 @@ return `
         break;
       case 'wecom-save': await saveWecom(); break;
       case 'wecom-test': await testWecom(); break;
+      /* ── v6.0.1：动态详情（页内一屏）──────────────────────────
+         打开时把评论块默认展开、记住列表滚动位置；返回时还原。
+         评论 / 点赞都走 render()，而 testimonial 详情就在 render 的重绘范围内，
+         所以数字与列表永远同步（弹窗方案在这里会停在旧数据上）。 */
+      case 'post-open': {
+        const pid = Number(el.dataset.id) || 0;
+        if (!pid) break;
+        const sc = $('#main');
+        if (sc) state.feedScroll = sc.scrollTop;
+        state.postMenu = 0;
+        state.postOpen = Object.assign({}, state.postOpen, {
+          [pid]: Object.assign({}, state.postOpen[pid], { comments: true }),
+        });
+        state.postViewId = pid;
+        render();
+        if (sc) sc.scrollTop = 0;
+        break;
+      }
+      case 'post-close': {
+        state.postViewId = 0;
+        state.postMenu = 0;
+        render();
+        const sc = $('#main');
+        if (sc) sc.scrollTop = Number(state.feedScroll) || 0;
+        break;
+      }
+      case 'rec-close': closeRecordView(); break;
       case 'rec-open': {
         // 先看，不直接进编辑态；要点「编辑」才进表单，避免手滑改到重要信息
         const r = state.records.find((x) => x.id === id);
@@ -9574,11 +10410,28 @@ return `
         const r = state.records.find((x) => x.id === id);
         if (!r) break;
         closeModal();
-        openRecordForm(r);
+        openRecordForm(r);   // 编辑表单仍然是弹窗（填完就关，不占一屏）
         break;
       }
       case 'rec-pin-toggle': toggleRecordPinned(id); break;
-      case 'rec-cat': state.recCategory = el.dataset.cat; render(); break;
+      case 'rec-cat':
+        /* v6.0.2：点任一真实分类都回到「当前」—— 归档是分类行里的一枚，
+           点了别的分类就该退出归档，否则会看到「归档 ∩ 某分类」这种交不出结果的组合。 */
+        state.recCategory = el.dataset.cat;
+        if (state.recShowArchived) {
+          state.recShowArchived = false;
+          refreshRecords().catch((err) => toast(err.message || '记录本加载失败', 'err'));
+        } else { render(); }
+        break;
+      /* v6.0.2：分类行末尾那枚「归档」—— 固定分类，不可改名、不可长按删除。 */
+
+      case 'rec-arch-chip':
+        if (!state.recShowArchived) {
+          state.recShowArchived = true;
+          state.recCategory = '全部';
+          refreshRecords().catch((err) => toast(err.message || '记录本加载失败', 'err'));
+        }
+        break;
       case 'rec-check-item': {
         const r = state.records.find((x) => x.id === id);
         if (!r) break;
@@ -9617,6 +10470,7 @@ return `
           if (lay) lay.dataset.recCommitted = '1';
           dropDraft(editDraftKey('record', id));
           closeModal();
+          if (Number(recViewId) === Number(id)) recViewId = null;   // v6.0.1：详情页跟着关掉
           await refreshRecords();
           toast('已删除', 'ok');
         } catch (err) { toast(err.message, 'err'); }
@@ -9625,21 +10479,59 @@ return `
 
       /* 我的 */
       /* v2.0.0 家庭记账 */
-      case 'bill-view': {
-        // 这几个按钮挂在 .segmented 上，值在子元素的 data-view 上 → 要回溯一层
-        const vb = e.target.closest('[data-view]');
-        if (vb && vb.dataset.view === 'cal') state.billStatsView = 'calendar';
-        await setBillView((vb && vb.dataset.view) || state.billView);
+      /* v6.0.2：点本月支出金额 → 升起本月明细抽屉。
+         第一次打开时才拉明细，平时不占一个请求。 */
+      case 'bill-open-sheet': {
+        /* v6.8.0 需求 4：从金额进来永远是「本月明细」全量 —— 之前关抽屉时
+           刻意留着分类，于是点过 top 分类后再点金额还是那一类，看起来像卡住了。
+           搜索词仍留着（那是用户当下在查的东西），只重置分类。 */
+        const hadCat = !!state.billCategory && state.billCategory !== '全部';
+        state.billCategory = '全部';
+        state.billSheetOpen = true;
+        if (!state.billListLoaded || hadCat) await refreshBillList();
+        render();
         break;
       }
-      /* v4.12.0 需求 3：统计下的「筛选查看 / 日历查看」 */
-      case 'bill-stats-view': {
-        const b = e.target.closest('[data-view]');
-        if (b) state.billStatsView = b.dataset.view === 'calendar' ? 'calendar' : 'filter';
-        if (state.billStatsView === 'calendar' && state.billCalLoaded !== currentBillCalKey()) {
-          await refreshBillCalendar();
-        }
+      /* v6.6.0 需求 3：点本月卡的某条 top 分类 = 直接看这一类这个月的账。
+         只带筛选条件，不回改「全家 / 我的」—— 上面那对切换是口径，这里是钻取。 */
+      case 'bill-cat-open': {
+        state.billCategory = el.dataset.cat || '全部';
+        state.billSheetOpen = true;
+        await refreshBillList();
         render();
+        break;
+      }
+      /* v6.0.2：点遮罩 / 右上角 ✕ 关掉抽屉。
+         ★ 关掉时不清分类与搜索词：下次打开还是刚才看的那一类，不用重新选一遍。 */
+      case 'bill-sheet-close': {
+        state.billSheetOpen = false;
+        render();
+        break;
+      }
+      /* v6.0.2：顶部菜单条那颗放大镜 —— 搜的就是当前页签的内容。
+         已展开时再点一下 = 收起并清空（与原来各页放大镜的手感一致）。
+         ★ 记账页的搜索框在明细抽屉里：点这里先把抽屉升起来，再展开输入框。 */
+      case 'app-search': {
+        const cfg = APP_SEARCH[state.tab];
+        if (!cfg) break;
+        /* 停在详情页时先退回列表 —— 详情里没有地方摆搜索框 */
+        state.postViewId = 0;
+        recViewId = null;
+        const open = !!state[cfg.flag] || !!String(state[cfg.query] || '').trim();
+        if (open) {
+          collapseAppSearch();
+        } else {
+          state[cfg.flag] = true;
+          if (state.tab === 'bills' && !state.billSheetOpen) {
+            state.billSheetOpen = true;
+            if (!state.billListLoaded) await refreshBillList();
+          }
+          render();
+          setTimeout(() => {
+            const inp = document.querySelector('[data-act="' + cfg.input + '"]');
+            if (inp) inp.focus();
+          }, 30);
+        }
         break;
       }
       /* v4.15.0 需求 2：原来「设置」页签的三块折叠已搬进「我的」，
@@ -9731,6 +10623,27 @@ return `
       case 'bill-cat-add': await addBillCategory(el.dataset.kind); break;
       case 'bill-cat-rules-save': await saveBillCatRules(); break;   // v4.17.0 需求 5
       case 'bill-cat-rules-reset': await resetBillCatRules(); break; // v4.18.0 需求 2：恢复内置默认规则
+      /* v6.4.0 需求 3：分类规则的标签墙 —— 切批量编辑 / 删整条 / 删单个词 / 加词 */
+      case 'bill-cat-rules-mode': state.catRulesBatch = !state.catRulesBatch; render(); break;
+      case 'cat-rule-del': {
+        const cat = String(el.dataset.cat || '');
+        await saveCatRules(catRulesOf().filter((r) => r.cat !== cat), `已删掉「${cat}」这条规则`);
+        break;
+      }
+      case 'cat-kw-del': {
+        const cat = String(el.dataset.cat || '');
+        const kw = String(el.dataset.kw || '');
+        const next = [];
+        for (const r of catRulesOf()) {
+          if (r.cat !== cat) { next.push({ cat: r.cat, kws: (r.kws || []).slice() }); continue; }
+          /* 一个词都不剩的规则不留 —— 服务端会以「至少要写一个关键词」整批拒掉 */
+          const kws = (r.kws || []).filter((w) => w !== kw);
+          if (kws.length) next.push({ cat: r.cat, kws });
+        }
+        await saveCatRules(next, `已删掉关键词「${kw}」`);
+        break;
+      }
+      case 'cat-kw-add': await addCatRuleKw(); break;
       case 'bill-cat-del': await delBillCategory(el.dataset.kind, el.dataset.cat); break;
       case 'bill-save-budgets': await saveBillBudgets(); break;
       case 'bill-save-ai': await saveBillAi(); break;
@@ -9883,7 +10796,10 @@ return `
         break;
       }
       case 'member-lock': openMemberLockForm(id, el.dataset.name, el.dataset.lock === '1'); break;
-      case 'modal-close': closeModal(); break;
+      /* v6.0.1：关掉弹窗后补一次 render —— 发帖草稿的角标挂在悬浮按钮上，
+         不重绘的话「敲了一半就关掉」的角标要等下次数据变化才出现。
+         数据没变时 render() 会因指纹一致直接早退，这一步几乎不花代价。 */
+      case 'modal-close': closeModal(); render(); break;
       default: break;
     }
   });
@@ -9899,7 +10815,7 @@ return `
     const act = seg.dataset.act;
     $$('button', seg).forEach((b) => b.classList.toggle('on', b === btn));
     const layer = $('#modal-layer');
-    if (act === 'prio-pick' && layer) layer.dataset.priority = btn.dataset.prio;
+
     if (act === 'vis-pick' && layer) {
       /* v4.28.2：可见范围切换。成员面板跟着显隐；参与人里的不可见成员立刻置灰。
          ★ 不在这里清空已勾的成员：从「指定」切回「全家」再切回来时，
@@ -9912,26 +10828,8 @@ return `
     /* v4.12.0：「重复」已从按钮组改成弹窗内自己的 <select>，
        它的选中态与副作用（隐藏「标为已完成」）都搬去了 openTodoForm 的 change 监听里，
        这里不再有 repeat-pick 分支。 */
-    // v1.9.0：动态页「动态流 / 按日历看」切换（不在弹窗里，所以不依赖 layer）
-    if (act === 'post-view' && btn.dataset.view) {
-      state.postView = btn.dataset.view;
-      if (state.postView === 'calendar' && !state.postCalDay) state.postCalDay = todayKey();
-      render();
-    }
-    // v4.9.0 需求 3：日历页签「待办列表 / 日历」切换 —— 交互与 post-view 完全一致
-    if (act === 'todo-view' && btn.dataset.view) {
-      state.todoView = btn.dataset.view === 'calendar' ? 'calendar' : 'list';
-      render();
-    }
-    // v1.9.0：记录本「当前记录 / 已归档」切换 —— 两个列表是两次不同的请求，必须重新拉
-    if (act === 'rec-arch-view') {
-      const to = btn.dataset.arch === '1';
-      if (to !== state.recShowArchived) {
-        state.recShowArchived = to;
-        state.recCategory = '全部';
-        refreshRecords().catch((err) => toast(err.message, 'err'));
-      }
-    }
+    /* v6.0.2：「当前 / 归档」分段下线，归档改成分类行里的一枚（动作名 rec-arch-chip），
+       这里不再有 rec-arch-view 分支。 */
     if (act === 'lock-mode-pick' && layer) {
       layer.dataset.mode = btn.dataset.mode;
       const isCustom = btn.dataset.mode === 'custom';
@@ -10195,6 +11093,12 @@ return `
     }
     const el = e.target.closest ? e.target.closest('[data-act]') : null;
     if (!el) return;
+    /* v6.4.0 需求 3：分类规则的加词框，回车即添加（不用先去点按钮） */
+    if (e.key === 'Enter' && el.dataset.act === 'cat-kw-text') {
+      e.preventDefault();
+      addCatRuleKw();
+      return;
+    }
     if (e.key === 'Enter' && el.dataset.act === 'comment-input') {
       e.preventDefault();
       sendComment(Number(el.dataset.id));
@@ -10425,26 +11329,6 @@ return `
       report(r, '张图片');
     }
 
-    if (el.id === 'rec-file') {
-      const files = Array.prototype.slice.call(el.files || []);
-      el.value = '';
-      if (!files.length) return;
-      const layer = $('#modal-layer');
-      if (!layer) return;
-      let imgs = [];
-      try { imgs = JSON.parse(layer.dataset.images || '[]'); } catch { /* 忽略 */ }
-      if (imgs.length + files.length > 9) { toast('最多 9 张图片', 'err'); return; }
-      const p = progressPanel(`正在处理 ${files.length} 张图片…`);
-      /* v4.17.0 需求 3：记录本图片统一存 {src, note}（备注可空）——
-         落库 / 草稿 / 展示三条链路形态一致。动态（contrib/post）两处保持字符串。 */
-      const r = await uploadImages(files, (path) => imgs.push({ src: path, note: '' }), (v) => p.set(v));
-      layer.dataset.images = JSON.stringify(imgs);
-      renderRecordThumbs(imgs);
-      scheduleRecordDraft();   // v4.3.3 需求 6
-      if (r.errors.length) p.fail(`${r.ok}/${files.length} 张成功`); else p.done('图片上传完成');
-      report(r, '张图片');
-    }
-
     /* 记录本正文插图（v4.16.0 需求 4）：图片文件走 /api/upload 落在服务器磁盘
        （与动态图片同一套存储与校验），正文里只写 `![图](路径)` 这一个引用 ——
        数据库里的 content 始终是纯文本，绝不存图片字节。 */
@@ -10487,7 +11371,9 @@ return `
       return;
     }
 
-    // 记录本附件（PDF / Office / 压缩包…）
+    /* v6.8.1 需求 3：记录本只有一个「附件」入口。图片按原来的图片链路上传
+       （本地压缩 + /api/upload + {src,note} 形态 + 缩略图备注），其余文件仍走
+       /api/upload-file。两个上限各算各的，不再把图片算进 10 个附件里。 */
     if (el.id === 'rec-att-file') {
       const files = Array.prototype.slice.call(el.files || []);
       el.value = '';
@@ -10495,20 +11381,39 @@ return `
       const layer = $('#modal-layer');
       if (!layer) return;
       let atts = [];
+      let imgs = [];
       try { atts = JSON.parse(layer.dataset.attachments || '[]'); } catch { /* 忽略 */ }
-      if (atts.length + files.length > 10) { toast('最多 10 个附件', 'err'); return; }
+      try { imgs = JSON.parse(layer.dataset.images || '[]'); } catch { /* 忽略 */ }
+      const imageFiles = files.filter(looksLikeImage);
+      const otherFiles = files.filter((f) => !looksLikeImage(f));
+      if (imgs.length + imageFiles.length > 9) { toast('最多 9 张图片', 'err'); return; }
+      if (atts.length + otherFiles.length > 10) { toast('最多 10 个附件', 'err'); return; }
       const errors = [];
-      let ok = 0;
+      let okImg = 0;
+      let okAtt = 0;
+      let done = 0;
       const total = files.length;
       const p = progressPanel(`正在上传 ${total} 个附件…`);
-      for (let i = 0; i < total; i++) {
-        try { atts.push(await uploadAttachment(files[i], (v) => p.set((i + v) / total))); ok++; }
-        catch (err) { errors.push(err && err.message ? err.message : `「${files[i].name}」上传失败`); }
-        p.set((i + 1) / total);
+      for (const f of files) {
+        try {
+          if (looksLikeImage(f)) {
+            const path = await uploadImage(f, (v) => p.set((done + v) / total));
+            imgs.push({ src: path, note: '' });   // 备注稍后写在缩略图下方
+            okImg++;
+          } else {
+            atts.push(await uploadAttachment(f, (v) => p.set((done + v) / total)));
+            okAtt++;
+          }
+        } catch (err) { errors.push(err && err.message ? err.message : `「${f.name}」上传失败`); }
+        done++;
+        p.set(done / total);
       }
+      layer.dataset.images = JSON.stringify(imgs);
       layer.dataset.attachments = JSON.stringify(atts);
+      renderRecordThumbs(imgs);
       renderRecordAtts(atts);
       scheduleRecordDraft();   // v4.3.3 需求 6
+      const ok = okImg + okAtt;
       if (errors.length) p.fail(`${ok}/${total} 个成功`); else p.done('附件上传完成');
       if (!errors.length) toast(`已添加 ${ok} 个附件`, 'ok');
       else {
@@ -10863,7 +11768,6 @@ return `
       date: modalValue('date'),
       startTime: modalValue('startTime'),
       repeat: modalValue('repeat'),
-      priority: layer.dataset.priority || 'normal',
       remindMode: modalValue('remindMode') || 'system',
       advanceValue: Number(modalValue('advanceValue')) || -1,
       advanceUnit: modalValue('advanceUnit') || 'minute',
@@ -10989,11 +11893,17 @@ return `
      正常情况下 0.8 秒的 debounce 已经写过了，但「敲完最后一个字立刻关页面」
      是最常见的漏写场景。
      v4.28.15：编辑态的三张表单也在这里补存（原来只有新建态）。 */
-  window.addEventListener('beforeunload', () => {
+  window.addEventListener('beforeunload', (ev) => {
     savePostDraftNow();
     saveRecordDraftNow();
     saveTodoDraftNow();
     savePostEditDraftNow();
+    /* v6.8.1 需求 6：边缘划入 / 浏览器后退由上面的 popstate 确认条管；
+       直接关标签页、全面屏手势划掉整个浏览器则只有原生 beforeunload 能拦。
+       ★ 两种路径别叠成两次确认：应用层放行时 allowLeave=true，这里就不弹。 */
+    if (allowLeave) return;
+    if (ev) ev.preventDefault();
+    if (ev) ev.returnValue = '';
   });
 
   function resetCompose(visibility) {
@@ -11186,9 +12096,9 @@ return `
 
   function composeThumbsHtml() {
     return (state.compose.images || []).map((im, i) =>
-      /* v4.28.12：data-nomenu —— 这张图只用于长按排序，不参与「长按弹图片菜单」。
-         MENU_SELECTOR 里本来就包含 .thumb img（记录页缩略图要靠它），所以不能
-         直接把它从选择器里摘掉，只能给发帖页这一处打标记，让两处手势入口跳过。 */
+      /* v4.28.12：data-nomenu —— 这张图只用于长按排序。
+         v6.4.0 起图片长按一律交回系统浏览器，只有这一处例外：拖拽排序时
+         系统菜单弹出来会打断手势，所以 contextmenu 只对 .thumb img[data-nomenu] 吃掉。 */
       `<div class="thumb"><img src="${esc(assetUrl(im.path))}" alt="" data-nomenu="1" data-act="img-view" data-src="${esc(im.path)}"><button type="button" data-act="compose-del" data-i="${i}">×</button></div>`).join('');
   }
 
@@ -11211,9 +12121,8 @@ return `
     const beginDrag = () => {
       if (!press) return;
       press.dragging = true;
-      /* 双保险：全局的「长按 500ms 弹图片菜单」已经在 touchstart 里跳过 data-nomenu，
-         但桌面右键 / 部分浏览器仍会在按下后才起计时 —— 起拖这一刻把计时器清干净。 */
-      clearTimeout(longPress.timer);
+      /* v6.4.0：项目自己的图片长按菜单已下线（交回系统浏览器），
+         这里不再需要去清它的计时器 —— 只保留「起拖就进拖拽态」这一件事。 */
       press.el.classList.add('thumb-drag');
       document.body.classList.add('is-img-drag');
       try { if (navigator.vibrate) navigator.vibrate(10); } catch { /* 忽略 */ }
@@ -11309,6 +12218,31 @@ return `
     if (!state.composeEmoji) return '';
     return `<div class="emoji-panel" id="compose-emoji">${COMPOSE_EMOJIS.map((e) =>
       `<button type="button" class="emoji-pick" data-act="compose-emoji-pick" data-emoji="${e}">${e}</button>`).join('')}</div>`;
+  }
+
+  /* v6.5.0：编辑动态的表情面板 —— 与发布页共用同一份 COMPOSE_EMOJIS，
+     连面板样式都不另写（.emoji-panel）。 */
+  function postEditEmojiHtml() {
+    if (!state.postEditEmoji) return '';
+    return `<div class="emoji-panel" id="post-edit-emoji">${COMPOSE_EMOJIS.map((e) =>
+      `<button type="button" class="emoji-pick" data-act="post-edit-emoji-pick" data-emoji="${e}">${e}</button>`).join('')}</div>`;
+  }
+  function insertPostEditEmoji(ch) {
+    const e = String(ch || '');
+    if (!e) return;
+    const layer = $('#modal-layer');
+    const ta = layer && layer.querySelector('[data-mk="content"]');
+    if (!ta) return;
+    const start = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+    const end = ta.selectionEnd == null ? start : ta.selectionEnd;
+    ta.value = `${ta.value.slice(0, start)}${e}${ta.value.slice(end)}`;
+    try {
+      ta.focus();
+      const at = start + e.length;
+      ta.setSelectionRange(at, at);
+    } catch { /* 老浏览器忽略 */ }
+    autoGrow(ta);
+    schedulePostEditDraft();
   }
 
   function composeTagChipsHtml() {
@@ -11429,34 +12363,52 @@ return `
     const vis0 = d ? (d.visibility === 'private' ? 'private' : 'family') : p.visibility;
     const visTo0 = d && Array.isArray(d.visibleTo)
       ? d.visibleTo.map(Number).filter(Boolean) : (p.visibleTo || []);
+    state.postEditEmoji = false;
     openModal({
       title: '编辑动态',
+      /* v6.5.0：与发布页同一套版式 —— 连「全屏大面板」这个形态也一致，
+         否则一个像表单、一个像浮窗，同一件事两种体感。 */
+      fullscreen: true,
       body: `
         ${d ? `<div class="draft-bar">
           <span class="grow">📝 已恢复上次未保存的内容</span>
           <button type="button" class="drop" data-act="post-draft-drop-edit" data-id="${p.id}">丢弃草稿</button>
         </div>` : ''}
-        <label class="field fld"><textarea class="fld-inp" data-mk="content" maxlength="5000" placeholder="记录此刻的生活…">${esc(content0)}</textarea><span class="flab">内容</span></label>
-        <div class="field"><span>图片</span>
-          <div class="composer-imgs" id="post-imgs">${postThumbHtml(imgs0)}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="post-img-add">＋ 图片</button>
-          <input type="file" accept="image/*" multiple class="hidden" id="post-file">
+        <!-- v6.5.0：编辑页与发布页**同一套版式** —— 可见范围在最上、正文 → 图片 → 视频 →
+             表情 → 工具条 → 标签，连类名都沿用 .composer / .composer-bar。
+             原来编辑页是「一行一个 field」的竖排表单，同一件事两个样子，改起来两处都得记。
+             ★ 钩子一个都没动：data-mk="content" / data-mk="tags" / #post-imgs / #post-file /
+               #post-videos / #post-video-file / post-img-add / post-video-add / post-video-del /
+               form-tag-add —— 保存与草稿链路照旧。 -->
+        <div class="composer">
+        <div class="compose-vis">${visPickHtml(vis0, visTo0)}</div>
+        <label class="field fld compose-text-field">
+          <textarea class="fld-inp" rows="4" maxlength="5000" data-autogrow data-max-h="360"
+                    data-mk="content" placeholder="记录此刻的生活…">${esc(content0)}</textarea>
+          <span class="flab">记录此刻的生活</span>
+        </label>
+        <div class="composer-imgs" id="post-imgs">${postThumbHtml(imgs0)}</div>
+        <div class="composer-videos" id="post-videos">${videoChipHtml(vids0, 'post-video-del', '', covers0)}</div>
+        <div id="post-edit-emoji-box">${postEditEmojiHtml()}</div>
+        <div class="composer-bar">
+          <div class="composer-ops-left">
+            <button type="button" class="btn-ghost btn-sm" data-act="post-img-add">＋ 图片</button>
+            <button type="button" class="btn-ghost btn-sm" data-act="post-video-add">＋ 视频</button>
+            <button type="button" class="btn-ghost btn-sm${state.postEditEmoji ? ' on' : ''}" data-act="post-edit-emoji">😊 表情</button>
+          </div>
+          <div class="composer-ops-right">
+            <span class="draft-hint hidden" id="post-edit-draft-hint"></span>
+          </div>
         </div>
-        <div class="field"><span>视频<span class="field-hint">（浏览器能播放的 MP4 / MOV / WebM，单段上限 ${maxVideoMb()}MB）</span></span>
-          <div class="composer-videos" id="post-videos">${videoChipHtml(vids0, 'post-video-del', '', covers0)}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="post-video-add">＋ 视频</button>
-          <input type="file" accept="video/*" multiple class="hidden" id="post-video-file">
-        </div>
-        <label class="field fld"><input class="fld-inp" type="text" data-mk="tags" maxlength="80" value="${esc(tags0)}" placeholder="例如：出游 美食"><span class="flab">标签</span></label>
-        ${allPostTags().length ? `<div class="field"><span>点选已有标签</span>
-          <div class="tag-pick">${allPostTags().slice(0, 12).map((t) =>
-            `<button type="button" class="chip" data-act="form-tag-add" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>
-        </div>` : ''}
-        <div class="field"><span>谁能看到</span>
-          ${visPickHtml(vis0, visTo0)}
-        </div>
-        <div class="composer-bar"><div class="spacer"></div>
-          <span class="draft-hint hidden" id="post-edit-draft-hint"></span>
+        <label class="field fld">
+          <input class="fld-inp" type="text" data-mk="tags" maxlength="80" value="${esc(tags0)}"
+                 placeholder="添加标签（用空格分隔）">
+          <span class="flab">标签</span>
+        </label>
+        ${allPostTags().length ? `<div class="tag-pick">${allPostTags().slice(0, 12).map((t) =>
+          `<button type="button" class="chip" data-act="form-tag-add" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
+        <input type="file" accept="image/*" multiple class="hidden" id="post-file">
+        <input type="file" accept="video/*" multiple class="hidden" id="post-video-file">
         </div>`,
       foot: `
         <div class="spacer"></div>
@@ -11540,27 +12492,46 @@ return `
     const vids = isEdit ? (c.videos || []) : [];
     // v4.6.0 需求 4：共创视频的封面映射（与帖子同一套口径，服务端列名 post_contribs.video_covers）
     const covers = (isEdit && c.videoCovers) ? c.videoCovers : {};
+    /* v6.6.0 需求 1：版式与发布页**完全一致** —— 用户的原话是「页面要和发帖页面一样」。
+       同一套 .composer：可见范围没有（共创跟随所属动态）、正文 → 图片 → 视频 → 表情 →
+       工具条 → 标签，连类名与钩子都沿用发布页那一套。
+       ★ 钩子：data-mk="content" / data-mk="tags" / #contrib-imgs / #contrib-videos /
+         #contrib-file / #contrib-video-file / contrib-img-add / contrib-video-add。
+         上传完成后的局部重绘（见 change 委托里的 #contrib-file 分支）认的就是这两个 id。
+       ★ 表情面板复用编辑动态那一套（state.postEditEmoji + #post-edit-emoji-box + 点外收起）。 */
+    state.postEditEmoji = false;
     openModal({
       title: isEdit ? '编辑补充内容' : `一起写 · ${p.ownerName}的动态`,
+      fullscreen: true,
       body: `
-        <div class="field"><span>补充内容</span>
-          <textarea data-mk="content" maxlength="2000" placeholder="补充一段说明、续写、或者加几张照片…">${esc(isEdit ? c.content : '')}</textarea></div>
-        <div class="field"><span>图片</span>
-          <div class="composer-imgs" id="contrib-imgs">${imgs.length ? postThumbHtml(imgs, 'contrib-img-del') : ''}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="contrib-img-add">＋ 图片</button>
-          <input type="file" accept="image/*" multiple class="hidden" id="contrib-file">
+        <div class="composer">
+        <label class="field fld compose-text-field">
+          <textarea class="fld-inp" rows="4" maxlength="2000" data-autogrow data-max-h="360"
+                    data-mk="content" placeholder="补充一段说明、续写、或者加几张照片…">${esc(isEdit ? c.content : '')}</textarea>
+          <span class="flab">补充内容</span>
+        </label>
+        <div class="composer-imgs" id="contrib-imgs">${imgs.length ? postThumbHtml(imgs, 'contrib-img-del') : ''}</div>
+        <div class="composer-videos" id="contrib-videos">${vids.length ? videoChipHtml(vids, 'contrib-video-del', '', covers) : ''}</div>
+        <div id="post-edit-emoji-box">${postEditEmojiHtml()}</div>
+        <div class="composer-bar">
+          <div class="composer-ops-left">
+            <button type="button" class="btn-ghost btn-sm" data-act="contrib-img-add">＋ 图片</button>
+            <button type="button" class="btn-ghost btn-sm" data-act="contrib-video-add">＋ 视频</button>
+            <button type="button" class="btn-ghost btn-sm" data-act="post-edit-emoji">😊 表情</button>
+          </div>
         </div>
-        <div class="field"><span>视频<span class="field-hint">（单段上限 ${maxVideoMb()}MB）</span></span>
-          <div class="composer-videos" id="contrib-videos">${vids.length ? videoChipHtml(vids, 'contrib-video-del', '', covers) : ''}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="contrib-video-add">＋ 视频</button>
-          <input type="file" accept="video/*" multiple class="hidden" id="contrib-video-file">
-        </div>
-        <small class="field-hint">${isEdit
-          ? '改完之后这条会标注「已编辑」，家人能看出内容后来动过。'
-          : '补充的内容会显示在这条动态下方，并标注是你加的。'}</small>`,
+        <label class="field fld">
+          <input class="fld-inp" type="text" data-mk="tags" maxlength="80" value=""
+                 placeholder="加个标签（用空格分隔）">
+          <span class="flab">标签</span>
+        </label>
+        ${allPostTags().length ? `<div class="tag-pick">${allPostTags().slice(0, 12).map((t) =>
+          `<button type="button" class="chip" data-act="form-tag-add" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
+        <input type="file" accept="image/*" multiple class="hidden" id="contrib-file">
+        <input type="file" accept="video/*" multiple class="hidden" id="contrib-video-file">
+        </div>`,
       foot: `
         <div class="spacer"></div>
-        <button type="button" class="btn-ghost" data-act="modal-close">取消</button>
         <button type="button" class="btn-primary" data-act="contrib-save" data-id="${p.id}" data-cid="${isEdit ? c.id : ''}">${isEdit ? '保存修改' : '添加'}</button>`,
       onMount: (layer) => {
         layer.dataset.images = JSON.stringify(imgs);
@@ -11581,16 +12552,18 @@ return `
     try { videos = JSON.parse(layer.dataset.videos || '[]'); } catch { /* 忽略 */ }
     try { videoCovers = JSON.parse(layer.dataset.videoCovers || '{}'); } catch { /* 忽略 */ }
     const content = modalValue('content').trim();
+    /* v6.6.0 需求 1：一起写加的标签并入主贴（服务端做并集，这里只负责读输入框） */
+    const tags = modalValue('tags').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean).slice(0, 10);
     if (!content && !images.length && !videos.length) { toast('写点什么，或加张图片 / 一段视频吧', 'err'); return; }
     try {
       if (contribId) {
-        await api(`/api/contribs/${contribId}`, { method: 'PATCH', body: { content, images, videos, videoCovers }, idem: 'contrib-save' });
+        await api(`/api/contribs/${contribId}`, { method: 'PATCH', body: { content, images, videos, videoCovers, tags }, idem: 'contrib-save' });
         closeModal();
         await refreshPosts();
         toast('已保存修改', 'ok');
         return;
       }
-      await api(`/api/posts/${postId}/contrib`, { method: 'POST', body: { content, images, videos, videoCovers }, idem: 'contrib-save' });
+      await api(`/api/posts/${postId}/contrib`, { method: 'POST', body: { content, images, videos, videoCovers, tags }, idem: 'contrib-save' });
       closeModal();
       await refreshPosts();
       toast('已添加，家人都能看到你的补充', 'ok');
@@ -11662,6 +12635,12 @@ return `
       || (Array.isArray(draft.attachments) && draft.attachments.length));
     /* 编辑草稿：只认这一条自己的，且库里那条在这之后没被别人改过 */
     const editD = isEdit ? readEditDraft('record', rec) : null;
+    /* v5.2.0：在记录本里先点了某个分类、再点「＋」新建 → 这条记录默认归到那个分类。
+       只认真实分类：停在「全部」或「归档」时仍按老默认「通用」；
+       在别处（首页等）打开新建时不带入，免得带进上次随手点的分类。 */
+    const pickedCat = (!isEdit && state.tab === 'records' && !state.recShowArchived
+      && state.recCategory && state.recCategory !== '全部'
+      && recordCategories().includes(state.recCategory)) ? state.recCategory : '';
     const r = isEdit
       ? (editD ? Object.assign({}, rec, {
         title: String(editD.title || ''),
@@ -11678,7 +12657,7 @@ return `
       : (draftOk ? {
         title: String(draft.title || ''),
         content: String(draft.content || ''),
-        category: String(draft.category || '通用'),
+        category: pickedCat || String(draft.category || '通用'),
         images: (Array.isArray(draft.images) ? draft.images : []).filter(Boolean),
         attachments: (Array.isArray(draft.attachments) ? draft.attachments : []).filter(Boolean),
         pinned: !!draft.pinned,
@@ -11686,7 +12665,7 @@ return `
         visibleTo: (Array.isArray(draft.visibleTo) ? draft.visibleTo : []).map(Number).filter(Boolean),
         remind: !!draft.remind,
       } : {
-        title: '', content: '', category: '通用', images: [], attachments: [],
+        title: '', content: '', category: pickedCat || '通用', images: [], attachments: [],
         pinned: false, visibility: 'family', visibleTo: [],
       });
     const cats = recordCategories();
@@ -11748,12 +12727,12 @@ return `
              大小规则直接标在按钮上 —— 规则要在「要按的地方」被读到。 -->
         <div class="field field-bare">
           <div class="composer-imgs" id="rec-imgs" data-gal="${esc(JSON.stringify((r.images || []).map(recImgSrc)))}">${recThumbHtml(r.images || [])}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="rec-img-add"><span class="ico ico-image" aria-hidden="true"></span>图片（单个不超过 ${maxImgMb()}MB，自动压缩）</button>
-          <input type="file" accept="image/*" multiple class="hidden" id="rec-file">
         </div>
+        <!-- v6.8.1 需求 3：只留一个「附件」入口。选到图片走原来的图片上传/压缩链路，
+             缩略图下面还能写备注；其它文件继续走 /api/upload-file。 -->
         <div class="field field-bare">
           <div class="attach-edit-list" id="rec-atts">${recAttHtml(r.attachments || [])}</div>
-          <button type="button" class="btn-ghost btn-sm" data-act="rec-att-add">＋ 添加附件（单个不超过 ${maxFileMb()}MB，最多 10 个）</button>
+          <button type="button" class="btn-ghost btn-sm" data-act="rec-att-add" title="图片单个不超过 ${maxImgMb()}MB（自动压缩），其它附件不超过 ${maxFileMb()}MB"><span class="ico ico-paperclip" aria-hidden="true"></span>附件</button>
           <input type="file" multiple class="hidden" id="rec-att-file">
         </div>`,
       foot: `
@@ -12012,7 +12991,7 @@ return `
             ${allKinds.map((k) => `<label class="check-line"><input type="checkbox" data-mk="akind-${k}"${cur.includes(k) ? ' checked' : ''}><span>${esc(kindLabel(k))}</span></label>`).join('')}
           </div>
         </div>
-        <div class="field"><span>免打扰时段<span class="field-hint">（留空 = 不启用，有变更就立刻提醒）</span></span>
+        <div class="field"><span>免打扰时段<span class="field-hint">（留空 = 不启用）</span></span>
           <div class="time-grid">
             <label><span>开始</span><input type="time" data-mk="aQuietStart" value="${esc(quietS)}"></label>
             <label><span>结束</span><input type="time" data-mk="aQuietEnd" value="${esc(quietE)}"></label>
@@ -12124,9 +13103,8 @@ return `
         <span class="field-hint">（不单独指定就跟随「推送方式」）</span></span>
         <select data-pref="${key}">
           <option value=""${!cur ? ' selected' : ''}>跟随推送方式设置（首选 ${esc(PUSH_LABEL[pushChannelOf(state.me)] || '企业微信')}）</option>
-          ${['auto', 'wecom', 'feishu', 'dingtalk', 'mail', 'both'].map((v) => `
-            <option value="${v}"${cur === v ? ' selected' : ''}>${esc(PUSH_LABEL[v])}</option>`).join('')}
-        </select></label>`;
+          ${catChannelOptions(cur)}
+        </select>${catChannelNote()}</label>`;
 
     const body = `
       <div class="prefs-block">
@@ -12351,7 +13329,7 @@ return `
           memberKv('动态', `${Number(cnt.posts) || 0} 条`),
           memberKv('账单', `${Number(cnt.bills) || 0} 笔`),
         ])}
-        <div class="note-box" style="margin-top:12px">这里是当前生效的值：个人没有单独设置的项目，显示的是他从家庭设置里取到的默认值。本页只读，修改仍请到对应入口操作。</div>`,
+        `,
       foot: '<button type="button" class="btn-ghost" data-act="modal-close">关闭</button>',
     });
   }
@@ -13042,7 +14020,7 @@ return `
   function notifyTimingSummary(s) {
     const quiet = quietOn(s) ? `${s.notifyQuietStart}–${s.notifyQuietEnd}` : '';
     if (!quiet) return '一有变更就立刻提醒';
-    return `免打扰 ${quiet}，期间的变更结束后合并成一封`;
+    return `免打扰 ${quiet}`;
   }
 
   /* ═══ 家庭设置 = 基础配置（v4.12.0 需求 8）═══════════════════════

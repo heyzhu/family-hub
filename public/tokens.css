@@ -1,56 +1,52 @@
 /* ═══════════════════════════════════════════════════════════════════════
-   我们一家 · 设计令牌（tokens.css）
+   我们一家 · 设计令牌（tokens.css）  v6.3.0 · Taste Skill 统一系统
    ---------------------------------------------------------------------
    ★ 必须比 styles.css **先**加载：index.html 里两条 link 的顺序不能换。
      组件层只写 var(--x)，从不写裸色值 —— 改这里的令牌，全站跟着变。
 
-   结构（沿用原 styles.css 的编号，便于对照老提交）：
-     §0.1 共用尺度：圆角 / 间距 / 字号 / 行高 / 阴影 / 动效 / 结构尺寸 / 控件高
-     §0.2 青野（绿）  §0.3 米白（奶油）  §0.4 澄蓝  §0.5 暖夜（暗色）
-     §0.6 兼容别名：--bg / --card / --soft 等历史名字，只作老样式不崩的保险
+   结构：
+     §0.1 共用尺度：圆角 / 间距 / 字号 / 行高 / 字距 / 海拔 / 动效 / 结构尺寸 / 控件高
+     §0.2 shadcn 语义契约：把色板翻译成 background / foreground / card / primary / …
+     §0.3 青禾（冷白 · 青蓝 · 默认） / §0.4 米白（赤陶） / §0.5 澄蓝（钴蓝） / §0.6 暖夜
+     §0.7 兼容别名：--bg / --card / --soft 等历史名字，只作老样式不崩的保险
 
-   ★ v5.0.9 界面改版（方案 C · 克制）：
-     四套色板整体重设为「iOS 分组列表」气质 ——
-       · 底色退到接近中性灰白，卡片一律纯白，层次只靠 1px 线；
-       · 阴影全部收掉（--shadow-s: none），只留给弹窗 / 灯箱 / toast 等浮层；
-       · 每套主题只留**一个**强调色（primary），accent / warn / danger 退成语义色，
-         不再参与「装饰」，避免一屏出现四种彩色；
-       · 暖夜改成 iOS 暗色（#000 底 + #1C1C1E 卡片），不再是暖棕。
-     色相身份不变：青野仍是绿，米白仍是暖橙，澄蓝仍是蓝。
+   ★ v6.3.0 按 Taste Skill 重新 deal：软件类取 cool-white-slate
+     （霜白底 #F7F9FA + 纯白卡 + 青蓝强调 #0D7480），字体 Epilogue + JetBrains Mono
+     （本地同源字体，中文继续用系统字）。四套主题共用同一套尺度与组件规则，
+     只换「底色 / 表面 / 线 / 文字 / 强调」五个语义色，换主题不会换排版。
 
-   ★ 新增一套主题要动 5 处，缺一处就会「切过去没反应」或「切过去一片糊」：
+   ★ 保留用户偏好的信息密度：摘要行、计数小字、说明型提示一律不删，
+     统一靠「同一套圆角 / 间距 / 行高 / 按钮 / 卡片 / 焦点环」来消除杂乱。
+
+   ★ 新增一套主题要动 5 处：
        theme-boot.js 的 THEMES + BAR（地址栏配色，手机端必须同步）
-       app.js 的 THEMES + THEME_META（设置页的主题卡片）
-       src/auth.js 的 THEMES（登录页要能认这个值）
-       styles.css 的 .theme-swatch.f-*（三格预览色）
+       app.js 的 THEMES + DEFAULT_THEME + THEME_META
+       index.html 的 meta#theme-color
        本文件的色板块（真正生效的那份）
-     _verify/_token-lint.js 会比对四套色板的令牌名集合是否一致。
+       styles.css 的 .theme-swatch.f-*（主题卡上的四色预览）
 
-   ★ 校验：node _verify/_token-lint.js
+   ★ 校验：node _verify-601/_token-lint.js
    ═══════════════════════════════════════════════════════════════════════ */
 
 /* ═══════════════════════════════════════════════════════════════════════
    §0 设计令牌
-   ---------------------------------------------------------------------
-   0.1 是「三套主题共用的尺度」，0.2~0.4 是「每套主题各自的颜色」。
-   颜色块里的顺序固定为：底色 → 表面 → 线 → 文字 → 品牌 → 语义 → 特殊。
    ═══════════════════════════════════════════════════════════════════════ */
 
 /* ── 0.1 共用尺度（与主题无关）───────────────────────────────────── */
 :root {
   color-scheme: light;
 
-  /* 圆角：四档够用 —— 控件 10、卡片 16、浮层 22、胶囊 999。
-     图片/缩略图统一 12，避免 8/9/10/11 混排。
-     ★ v5.0.9：控件圆角 12 → 10、媒体 14 → 12，向 iOS 的分组列表靠拢。 */
+  /* 圆角：Taste Skill 的 soft 刻度 —— 8 / 12 / 20，全站只在这 5 个值里取。
+     控件 10 / 卡片 14 / 浮层 20 / 图片 10 / 药丸 999。
+     ★ 别再出现 11、15、18 混排 —— v6.1.0 之前正是这么乱的。 */
   --r-xs: 8px;
   --r-s: 10px;
-  --r-m: 16px;
-  --r-l: 22px;
+  --r-m: 14px;
+  --r-l: 20px;
+  --r-media: 10px;
   --r-pill: 999px;
-  --r-media: 12px;
 
-  /* 间距（4px 基数）：页面内边距 14、卡片内边距 10/16、组件间距 6/8/12、分组 20/28 */
+  /* 间距（4px 基数）：页面内边距 16、卡片内边距 16、组件间距 6/8/12、分组 20/28 */
   --sp-1: 4px;
   --sp-2: 6px;
   --sp-3: 8px;
@@ -61,29 +57,48 @@
   --sp-8: 20px;
   --sp-9: 24px;
   --sp-10: 32px;
+  --sp-11: 40px;
+  --sp-12: 48px;
+  --sp-13: 64px;
 
-  /* 字号：11 辅助 / 12 元信息 / 13 次要正文 / 14 正文 / 15 强调正文 / 17 卡片标题 / 20 页面标题 / 26 登录标题 */
+  /* 字号：11 辅助 / 12 元信息 / 13 次要正文 / 14 正文 / 15 强调正文 / 17 卡片标题 /
+     24 页面标题 / 32 登录与大数字。★ 标题从 23/31 抬到 24/32，配紧字距才有「大气」。 */
   --fs-2xs: 11px;
   --fs-xs: 12px;
   --fs-s: 13px;
   --fs-m: 14px;
   --fs-l: 15px;
   --fs-xl: 17px;
-  --fs-2xl: 20px;
-  --fs-3xl: 26px;
+  --fs-2xl: 24px;
+  --fs-3xl: 32px;
+  /* 正文阅读字号：Taste Skill 要求正文 ≥16px。列表元信息仍保持 12/13，
+     但动态正文、记录正文、弹窗段落统一走这一个字号，不再各页自己拍脑袋。 */
+  --fs-read: 16px;
+
+  /* 字体：拉丁字母 / 数字走本地 Epilogue + JetBrains Mono（见 vendor/fonts/NOTICE.md），
+     中文交给系统字，避免为没有中文字形的 webfont 付下载与渲染代价。 */
+  --font-ui: 'Epilogue', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-num: 'JetBrains Mono', 'Epilogue', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
 
   --lh-body: 1.6;
-  --lh-title: 1.32;
+  --lh-title: 1.28;
+  --lh-tight: 1.18;
 
-  /* 阴影：v5.0.9 起「内容层零阴影」——
-     --shadow-s 直接归零（按钮 / 分段选中 / 卡片一律平涂），
-     层次交给 1px 线与留白；只有浮层（弹窗 / 灯箱 / 菜单 / toast）保留 --shadow-m / -l。 */
-  --shadow-s: none;
-  --shadow-m: 0 10px 28px -14px rgba(0, 0, 0, .20);
-  --shadow-l: 0 28px 64px -22px rgba(0, 0, 0, .32);
+  /* 字距：大字号必须收，否则中文标题会显得「散」；小字号反而要放一点，才不闷 */
+  --tr-title: -.022em;
+  --tr-tight: -.011em;
+  --tr-wide: .02em;
+
+  /* 海拔：4 档中性投影。卡片用 xs，悬浮态 sm，浮层 md，弹窗 lg。
+     ★ 不用品牌色投影（见文件头说明）。 */
+  --elev-1: 0 1px 2px 0 rgba(9, 13, 11, .05);
+  --elev-2: 0 1px 3px 0 rgba(9, 13, 11, .07), 0 1px 2px -1px rgba(9, 13, 11, .06);
+  --elev-3: 0 6px 16px -4px rgba(9, 13, 11, .10), 0 2px 6px -2px rgba(9, 13, 11, .06);
+  --elev-4: 0 20px 48px -14px rgba(9, 13, 11, .18), 0 6px 16px -8px rgba(9, 13, 11, .08);
 
   /* 动效：只用于 hover / 焦点 / 入场，一律 ≤ 220ms */
   --ease: cubic-bezier(.33, .72, .30, 1);
+  --ease-soft: cubic-bezier(.16, .84, .44, 1);
   --t-fast: .14s;
   --t-mid: .22s;
 
@@ -93,255 +108,412 @@
   --rail-w: 240px;
   --safe-b: env(safe-area-inset-bottom, 0px);
 
-  /* 控件高度：小 30（行内）/ 标准 38 / 大 46 */
-  --h-sm: 30px;
-  --h-md: 38px;
-  --h-lg: 46px;
+  /* 控件高度：行内 28 / 小 34 / 标准 44 / 大 48 —— 触控目标一律 ≥ 44 命中区 */
+  --h-xs: 28px;
+  --h-sm: 34px;
+  --h-md: 44px;
+  --h-lg: 48px;
 
-  /* ── v4.28.12：三组「不随主题翻转」的颜色 ──────────────────────────
-     --on-solid         压在与主题无关的深色实底上的文字（toast / 图片浮层按钮）
-     --on-primary-wash  主色实底上的"浅水"叠色：浅色主题叠白，暗色主题叠黑
-     --glass / --glass-ink  灯箱上的浮动圆钮（永远白底深图标，因为灯箱底色恒为黑）
-     前两套浅色主题不写，直接继承这里的默认值；night 只覆盖 --on-primary-wash。 */
+  /* ── 「不随主题翻转」的颜色 ──────────────────────────────────────
+     为什么能恒定：这几处底下压的都是**恒定的深色**，不是主题色。
+     --on-solid     深底反白（toast / 实底主按钮 / 已勾选的方块）
+     --on-grad*     渐变块（登录头 / 我的身份卡 / 日历头 / 选中导航）上的
+                    反白层次。渐变四套主题都是「深 → 亮」同一色相，纸面亮度怎么变
+                    它都深，所以这几档白不该跟着主题翻 —— 翻了反而在同一块
+                    渐变上出现两套白，看起来像脏。 */
   --on-solid: #fff;
+  /* 白实底（--on-solid）上写字用的墨 —— 四套主题各自给值（亮色 = 深主色，
+     暗色 = 暖黑），这里只给兜底，防止将来新增主题漏配时字直接消失。 */
+  --on-solid-ink: var(--primary-dark);
+  --on-grad: #fff;                         /* 主字 / 主图标 */
+  --on-grad-82: rgba(255, 255, 255, .82);  /* 副字、说明 */
+  --on-grad-52: rgba(255, 255, 255, .52);  /* 头像描边这类「看得见但不抢」的线 */
+  --on-grad-16: rgba(255, 255, 255, .16);  /* 弱填充：logo 底片 */
+  --on-grad-20: rgba(255, 255, 255, .20);  /* 弱填充：胶囊 / 徽标 */
+  --on-grad-24: rgba(255, 255, 255, .24);  /* 弱填充：头像角标 */
+  --on-grad-40: rgba(255, 255, 255, .40);  /* 内描边：选中格的 inset 亮边 */
+  /* v6.6.0：渐变块上的「较上月」两档 —— 卡片底永远是深色渐变（四套色板都深），
+     所以浅珊瑚/浅薄荷白系这两档不必跟主题翻；翻了反而在深底上读不出来。 */
+  --on-grad-up: #ffcfc2;                   /* 支出变多（红向） */
+  --on-grad-down: #c6ecd8;                 /* 支出变少（绿向） */
   --on-primary-wash: rgba(255, 255, 255, .26);
   --glass: rgba(255, 255, 255, .92);
-  --glass-ink: #3b332b;
+  --glass-ink: #10130f;
+  /* v6.5.0：导航「玻璃胶囊」四档。半透明白在浅色与暗色主题上都成立（胶囊压在
+     底色上，随后面的背景亮度自动显出来），所以只写一次、不跟色板翻 —— 
+     翻成深色会出现「暗色主题里一块更暗的胶囊」，反而看不出选中。 */
+  --glass-cap: rgba(255, 255, 255, .52);
+  --glass-cap-line: rgba(255, 255, 255, .68);
+  --glass-cap-hi: rgba(255, 255, 255, .82);
+  --glass-cap-shade: rgba(16, 19, 15, .07);
 }
 
-/* ── 0.2 主题一：青野（松林绿）────────────────────────────────────────
-   v5.0.9：底色退成带一点绿意的中性灰白（#F3F5F3），卡片纯白，
-   主色从墨绿改成更干净的 #15803D（对白字 5.02:1，WCAG AA 之上）。 */
-:root[data-theme="forest"] {
-  --paper: #f3f5f3;
-  --paper-2: #e7ebe7;
-  --paper-3: #dbe1db;
+/* ── 0.2 shadcn 语义契约 ───────────────────────────────────────────────
+   把上面的色板翻译成 shadcn/ui 那套命名。ui.css 的组件层只认这一层名字
+   （background / foreground / card / muted-foreground / border / input / ring），
+   别在组件里直接写 --paper / --line —— 那样换一套组件库又得重来一遍。
 
+   ★ 这里只写 :root 一条就够：值全是 var(--paper) 这种「运行时再解析」的引用，
+   跟具体是哪套色板无关，不需要逐套列一遍。之前逐套罗列的写法还有个副作用 ——
+   它和下面 §0.3~0.6 的色板块抢同一个选择器，e2e 里「取暖夜色板」的正则会先撞到
+   本块（本块没有十六进制值 → 断言假红）。 */
+:root {
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card-foreground: var(--ink);
+  --muted-foreground: var(--muted);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring-c: var(--primary);
+
+}
+
+/* ── 0.3 ~ 0.6 四套色板（v6.6.0：用户从 10 套预览里选了第 1 / 3 / 6 / 10 套）──────
+   赭石（暖纸 · 深赭）/ 勃艮第（粉灰 · 酒红）/ 靛青（冷白 · 靛蓝）/ 炭铜（炭黑 · 铜，暗色）。
+   ★ 色相全部取自 Sanzo Wada《配色总览》348 组，底与墨按 OKLCH 现算；
+     生成脚本在 _design/palettes/_gen-themes.mjs（改色板改那里，别手改这里）。
+   ★ 主题键名沿用 qinghe / paper / ocean / night：换键名要迁移 users.theme、
+     localStorage 与服务端白名单，而用户看不到任何区别。显示名与配色已换。 */
+
+/* ── 主题「赭石」（暖纸 · 深赭）───────────────────────────────────
+   色相取自 Sanzo Wada《配色总览》：强调 #a85a2e，副色 #d8a37b。
+   底与墨按 OKLCH 现算（见 _design/palettes/_gen-themes.mjs），不是手调十六进制。
+   ★ 主题键名仍是历史上的 qinghe —— 换键名要迁移 users.theme / localStorage /
+     服务端白名单，而用户看不到任何区别，所以只换配色与显示名。 */
+:root,
+:root[data-theme="qinghe"] {
+  --paper: #faf5f3;
+  --paper-2: #f3ede9;
+  --paper-3: #dcd6d4;
   --surface: #ffffff;
-  --surface-2: #edf1ed;
-  --surface-3: #e4eae4;
-
-  --line: #e1e7e1;
-  --line-strong: #bcc7bc;
-  --line-soft: #ecf0ec;
-
-  --ink: #16201a;
+  --surface-2: #f2f1f0;
+  --surface-3: #e3e1e1;
+  --line: #dfd9d6;
+  --line-strong: #b4ada9;
+  --line-soft: #ede7e5;
+  --ink: #251c16;
   --ink-inverse: #ffffff;
-  --text: #16201a;
-  --text-2: #48564d;
-  --muted: #637068;
-
-  --primary: #15803d;
-  --primary-dark: #166534;
-  --primary-soft: #e2f3e6;
-  --primary-line: #b7e0c2;
-  --primary-ink: #166534;
-
-  --accent: #b45309;
-  --accent-dark: #92400e;
-  --accent-soft: #fbf0dd;
-  --accent-line: #ecd5ae;
+  --text: #251c16;
+  --text-2: #5a504a;
+  --muted: #7b726d;
+  --primary: #9f5830;
+  --primary-dark: #8b3f0e;
+  --primary-soft: #f7efec;
+  --primary-line: #e8d2c8;
+  --primary-ink: #975129;
+  --accent: #895e3c;
+  --accent-dark: #714c2f;
+  --accent-soft: #f3eeea;
+  --accent-line: #ded0c6;
 
   --warn: #a16207;
-  --warn-soft: #f7efd9;
-  --warn-line: #e6d3a8;
-  --warn-ink: #854d0e;
-
-  --danger: #dc2626;
-  --danger-soft: #fee4e2;
-  --danger-line: #f9c6c2;
-  --danger-ink: #b91c1c;
-
-  --dot: #dc2626;
-  --glow-1: rgba(21, 128, 61, .08);
-  --glow-2: rgba(180, 83, 9, .06);
-  --bar-bg: rgba(255, 255, 255, .82);
-  --scrim: rgba(0, 0, 0, .45);
+  --warn-soft: #f6efe8;
+  --warn-line: #e8d5c4;
+  --warn-ink: #945800;
+  --danger: #c0242a;
+  --danger-soft: #fcedeb;
+  --danger-line: #f6cac6;
+  --danger-ink: #c0242a;
+  --dot: #c0242a;
+  /* v6.7.0：支出「较上月」变少用的绿。三块大卡改成中性底之后，
+     原来渐变块上的浅薄荷（--on-grad-down）在白卡上读不出来，换成语义色；
+     红向照旧用 --danger。 */
+  --money-down: #2f7a55;
+  /* v6.7.1：三块大卡（日历头 / 本月支出 / 我的身份卡）取「主题背景色 --paper ×
+     主题按钮色 --primary」的中间值 —— 带主题色相，但不浓不淡。
+     ★ 面板上的字按面板现算：主字 7:1、副字/强调 4.6:1、涨跌 4.5:1，
+       不要再假设它是深底（反白）或白底（--ink）。 */
+  --panel: #cea590;
+  /* v6.8.1：毛玻璃底（更透的中间色，两档叠渐变 + 高光亮边） */
+  --panel-glass: rgba(206, 165, 144, 0.66);
+  --panel-glass-2: rgba(226, 201, 188, 0.52);
+  --panel-gloss: rgba(255, 255, 255, 0.26);
+  --panel-edge: rgba(255, 255, 255, 0.36);
+  /* v6.8.2：发帖悬浮按钮的毛玻璃（半透明主色两档 + 亮边） */
+  --fab-glass: rgba(159, 88, 48, 0.72);
+  --fab-glass-2: rgba(139, 63, 14, 0.78);
+  --fab-edge: rgba(255, 255, 255, 0.46);
+  --panel-soft: #e2c9bc;
+  --panel-line: #b08d7a;
+  --panel-ink: #251c16;
+  --panel-ink-2: #473f3b;
+  --panel-accent: #6e2d00;
+  --panel-up: #890011;
+  --panel-down: #004c2e;
+  --on-solid-ink: #8b3f0e;
+  --glow-1: rgba(159, 88, 48, 0.05);
+  --glow-2: rgba(137, 94, 60, 0.04);
+  --bar-bg: rgba(255, 255, 255, 0.86);
+  --scrim: rgba(0, 0, 0, 0.42);
   --media: #000000;
+  --grad: linear-gradient(150deg, #412516, #9f5830);
+  --grad-deep: linear-gradient(165deg, #331404, #412516 58%, #9f5830);
+  --dot-todo: #a77b64;
+  --dot-post: #9f7758;
+  --dot-bill: #817b59;
+  /* v6.7.1：三枚日历点只长在中间色面板上，按面板对比度现算（原按白卡调的浅色会糊） */
+  --cdot-todo: #774e38;
+  --cdot-post: #744f31;
+  --cdot-bill: #625c3b;
+  --cell-tint: rgba(255, 255, 255, 0.14);
+  --ring-inv: rgba(255, 255, 255, 0.7);
+  --shadow-tint: rgba(0, 0, 0, 0.16);
 }
 
-/* ── 0.3 主题二：米白（暖橙）──────────────────────────────────────────
-   v5.0.9：从「整页奶油色」退到「暖调中性灰白」（#F5F3F1），
-   主色由焦糖棕换成更明确的橙红 #C2410C（对白字 6.31:1）。
-   保留的是「暖」，不是「黄」—— 页面干净了，暖意交给主色与少量辅色。 */
-:root,
+/* ── 主题「勃艮第」（粉灰 · 酒红）───────────────────────────────────
+   色相取自 Sanzo Wada《配色总览》：强调 #8c2b26，副色 #a89440。
+   底与墨按 OKLCH 现算（见 _design/palettes/_gen-themes.mjs），不是手调十六进制。
+   ★ 主题键名仍是历史上的 paper —— 换键名要迁移 users.theme / localStorage /
+     服务端白名单，而用户看不到任何区别，所以只换配色与显示名。 */
 :root[data-theme="paper"] {
-  --paper: #f5f3f1;
-  --paper-2: #ebe8e5;
-  --paper-3: #e0dcd8;
-
+  --paper: #faf5f5;
+  --paper-2: #f4ecec;
+  --paper-3: #dcd6d6;
   --surface: #ffffff;
-  --surface-2: #f0edea;
-  --surface-3: #e8e4e0;
-
-  --line: #e6e1dc;
-  --line-strong: #c9c1b9;
-  --line-soft: #efebe7;
-
-  --ink: #1c1b1a;
+  --surface-2: #f2f1f1;
+  --surface-3: #e3e1e1;
+  --line: #dfd9d9;
+  --line-strong: #b4acac;
+  --line-soft: #ede7e7;
+  --ink: #261b1b;
   --ink-inverse: #ffffff;
-  --text: #1c1b1a;
-  --text-2: #55504b;
-  --muted: #6e6862;
+  --text: #261b1b;
+  --text-2: #5b4f4f;
+  --muted: #7d7171;
+  --primary: #a84d45;
+  --primary-dark: #93322c;
+  --primary-soft: #f8efed;
+  --primary-line: #ebd0cc;
+  --primary-ink: #a34841;
+  --accent: #79681b;
+  --accent-dark: #635410;
+  --accent-soft: #f1efe8;
+  --accent-line: #d8d3c0;
 
-  --primary: #c2410c;
-  --primary-dark: #9a3412;
-  --primary-soft: #fdece3;
-  --primary-line: #f7cdb6;
-  --primary-ink: #9a3412;
-
-  --accent: #0f766e;
-  --accent-dark: #115e59;
-  --accent-soft: #e2f1ef;
-  --accent-line: #b5dcd7;
-
-  --warn: #b45309;
-  --warn-soft: #fbf0dd;
-  --warn-line: #ecd5ae;
-  --warn-ink: #92400e;
-
-  --danger: #dc2626;
-  --danger-soft: #fee4e2;
-  --danger-line: #f9c6c2;
-  --danger-ink: #b91c1c;
-
-  --dot: #dc2626;
-  --glow-1: rgba(194, 65, 12, .08);
-  --glow-2: rgba(15, 118, 110, .06);
-  --bar-bg: rgba(255, 255, 255, .82);
-  --scrim: rgba(0, 0, 0, .45);
+  --warn: #a16207;
+  --warn-soft: #f6efe8;
+  --warn-line: #e8d5c4;
+  --warn-ink: #945800;
+  --danger: #c0242a;
+  --danger-soft: #fcedeb;
+  --danger-line: #f6cac6;
+  --danger-ink: #c0242a;
+  --dot: #c0242a;
+  /* v6.7.0：支出「较上月」变少用的绿。三块大卡改成中性底之后，
+     原来渐变块上的浅薄荷（--on-grad-down）在白卡上读不出来，换成语义色；
+     红向照旧用 --danger。 */
+  --money-down: #2b7355;
+  /* v6.7.1：主题底 × 主题按钮色的中间值（详见青禾块注释） */
+  --panel: #d5a09a;
+  /* v6.8.1：毛玻璃底（更透的中间色，两档叠渐变 + 高光亮边） */
+  --panel-glass: rgba(213, 160, 154, 0.66);
+  --panel-glass-2: rgba(231, 198, 194, 0.52);
+  --panel-gloss: rgba(255, 255, 255, 0.26);
+  --panel-edge: rgba(255, 255, 255, 0.36);
+  /* v6.8.2：发帖悬浮按钮的毛玻璃（半透明主色两档 + 亮边） */
+  --fab-glass: rgba(168, 77, 69, 0.72);
+  --fab-glass-2: rgba(147, 50, 44, 0.78);
+  --fab-edge: rgba(255, 255, 255, 0.46);
+  --panel-soft: #e7c6c2;
+  --panel-line: #b68884;
+  --panel-ink: #261b1b;
+  --panel-ink-2: #483d3d;
+  --panel-accent: #761f1c;
+  --panel-up: #890011;
+  --panel-down: #004b32;
+  --on-solid-ink: #93322c;
+  --glow-1: rgba(168, 77, 69, 0.05);
+  --glow-2: rgba(121, 104, 27, 0.04);
+  --bar-bg: rgba(255, 255, 255, 0.86);
+  --scrim: rgba(0, 0, 0, 0.42);
   --media: #000000;
+  --grad: linear-gradient(150deg, #44201d, #a84d45);
+  --grad-deep: linear-gradient(165deg, #360f0c, #44201d 58%, #a84d45);
+  --dot-todo: #ae756e;
+  --dot-post: #8f8041;
+  --dot-bill: #8f755b;
+  --cdot-todo: #7d4842;
+  --cdot-post: #655613;
+  --cdot-bill: #6f563d;
+  --cell-tint: rgba(255, 255, 255, 0.14);
+  --ring-inv: rgba(255, 255, 255, 0.7);
+  --shadow-tint: rgba(0, 0, 0, 0.16);
 }
 
-/* ── 0.4 主题三：澄蓝（靛蓝海风）────────────────────────────────────────
-   v5.0.9：底色退成冷调中性灰白（#F4F6F9），主色 #0A63E0（对白字 5.56:1），
-   辅色用橙 #EA580C 把冷感拉回来 —— 仍然只有主色是「大面积」的蓝。 */
+/* ── 主题「靛青」（冷白 · 靛蓝）───────────────────────────────────
+   色相取自 Sanzo Wada《配色总览》：强调 #33477f，副色 #97acc8。
+   底与墨按 OKLCH 现算（见 _design/palettes/_gen-themes.mjs），不是手调十六进制。
+   ★ 主题键名仍是历史上的 ocean —— 换键名要迁移 users.theme / localStorage /
+     服务端白名单，而用户看不到任何区别，所以只换配色与显示名。 */
 :root[data-theme="ocean"] {
-  --paper: #f4f6f9;
-  --paper-2: #e9edf3;
-  --paper-3: #dde3ec;
-
+  --paper: #f4f6fb;
+  --paper-2: #eceef4;
+  --paper-3: #d5d8dd;
   --surface: #ffffff;
-  --surface-2: #eef1f6;
-  --surface-3: #e6eaf1;
-
-  --line: #e0e5ed;
-  --line-strong: #b9c3d2;
-  --line-soft: #ebeff5;
-
-  --ink: #141b26;
+  --surface-2: #f1f1f2;
+  --surface-3: #e1e2e3;
+  --line: #d8dae0;
+  --line-strong: #abaeb5;
+  --line-soft: #e6e9ee;
+  --ink: #1a1e27;
   --ink-inverse: #ffffff;
-  --text: #141b26;
-  --text-2: #465266;
-  --muted: #647083;
+  --text: #1a1e27;
+  --text-2: #4e535c;
+  --muted: #70747d;
+  --primary: #566ba1;
+  --primary-dark: #40558e;
+  --primary-soft: #eff1f7;
+  --primary-line: #d0d7e7;
+  --primary-ink: #4e6398;
+  --accent: #596a81;
+  --accent-dark: #47566a;
+  --accent-soft: #edeff2;
+  --accent-line: #ced3db;
 
-  --primary: #0a63e0;
-  --primary-dark: #0b4fb5;
-  --primary-soft: #e4eefc;
-  --primary-line: #b9d3f8;
-  --primary-ink: #0b4fb5;
-
-  --accent: #c2410c;
-  --accent-dark: #c2410c;
-  --accent-soft: #fdece3;
-  --accent-line: #f7cdb6;
-
-  --warn: #b45309;
-  --warn-soft: #fbf0dd;
-  --warn-line: #ecd5ae;
-  --warn-ink: #92400e;
-
-  --danger: #dc2626;
-  --danger-soft: #fee4e2;
-  --danger-line: #f9c6c2;
-  --danger-ink: #b91c1c;
-
-  --dot: #dc2626;
-  --glow-1: rgba(10, 99, 224, .08);
-  --glow-2: rgba(234, 88, 12, .06);
-  --bar-bg: rgba(255, 255, 255, .82);
-  --scrim: rgba(0, 0, 0, .45);
+  --warn: #a16207;
+  --warn-soft: #f6efe8;
+  --warn-line: #e8d5c4;
+  --warn-ink: #945800;
+  --danger: #c0242a;
+  --danger-soft: #fcedeb;
+  --danger-line: #f6cac6;
+  --danger-ink: #c0242a;
+  --dot: #c0242a;
+  /* v6.7.0：支出「较上月」变少用的绿。三块大卡改成中性底之后，
+     原来渐变块上的浅薄荷（--on-grad-down）在白卡上读不出来，换成语义色；
+     红向照旧用 --danger。 */
+  --money-down: #2b7355;
+  /* v6.7.1：主题底 × 主题按钮色的中间值（详见青禾块注释） */
+  --panel: #a2afce;
+  /* v6.8.1：毛玻璃底（更透的中间色，两档叠渐变 + 高光亮边） */
+  --panel-glass: rgba(162, 175, 206, 0.66);
+  --panel-glass-2: rgba(198, 207, 226, 0.52);
+  --panel-gloss: rgba(255, 255, 255, 0.26);
+  --panel-edge: rgba(255, 255, 255, 0.36);
+  /* v6.8.2：发帖悬浮按钮的毛玻璃（半透明主色两档 + 亮边） */
+  --fab-glass: rgba(86, 107, 161, 0.72);
+  --fab-glass-2: rgba(64, 85, 142, 0.78);
+  --fab-edge: rgba(255, 255, 255, 0.46);
+  --panel-soft: #c6cfe2;
+  --panel-line: #8a95b1;
+  --panel-ink: #1a1e27;
+  --panel-ink-2: #3d4149;
+  --panel-accent: #2d3f71;
+  --panel-up: #8b0011;
+  --panel-down: #004c33;
+  --on-solid-ink: #40558e;
+  --glow-1: rgba(86, 107, 161, 0.05);
+  --glow-2: rgba(89, 106, 129, 0.04);
+  --bar-bg: rgba(255, 255, 255, 0.86);
+  --scrim: rgba(0, 0, 0, 0.42);
   --media: #000000;
+  --grad: linear-gradient(150deg, #232c41, #566ba1);
+  --grad-deep: linear-gradient(165deg, #141d34, #232c41 58%, #566ba1);
+  --dot-todo: #7785a6;
+  --dot-post: #6d829e;
+  --dot-bill: #837291;
+  --cdot-todo: #4b5876;
+  --cdot-post: #465974;
+  --cdot-bill: #665673;
+  --cell-tint: rgba(255, 255, 255, 0.14);
+  --ring-inv: rgba(255, 255, 255, 0.7);
+  --shadow-tint: rgba(0, 0, 0, 0.16);
 }
 
-/* ── 0.5 主题四：暖夜（暗色）────────────────────────────────────────────
-   v5.0.9：改成 iOS 暗色阶梯 —— #000（底）→ #1C1C1E（卡片）→ #2C2C2E（浮起）。
-   ★ 之前刻意避开纯黑（怕「过暗」），但那是暖棕底 + 暖棕卡的组合问题；
-     iOS 的做法是「底纯黑、卡片只抬一级」，卡片与底的对比反而柔和，
-     长文阅读时文字落在 #1C1C1E 上（正文对卡片 14.6:1），比暖棕版更稳。
-
-   主色是能在深底上承载深字的亮橙 #FF9F5A —— 暗色主题里按钮是「亮底深字」，
-   所以 --ink-inverse 也跟着翻成深色，四套主题共用同一套组件规则。
-
-   ★ 三处必须一起写，否则暗色下会「看不见」或「一片糊」：
-     1. --shadow-*：浅色的 rgba(0,0,0,.2) 在纯黑底上等于没有，浮层要更深；
-     2. color-scheme: dark：原生下拉 / 日期框 / 滚动条才会跟着变暗；
-     3. --on-primary-wash：日历选中格上那层"白色浅水"，这里要反过来用黑色。
-   ★ toast 的底色是固定的深色（与主题无关），所以它的字色用 --on-solid
-     （恒定白），不能跟着 --ink-inverse 一起翻。 */
+/* ── 主题「炭铜」（炭黑 · 铜 · 暗色）──────────────────────────
+   四套里唯一的暗色。暗色的三层面靠 --paper(画布) / --paper-2 / --surface 拉开，
+   卡片仍是最亮的一档；--on-grad-* 那批白不用翻（渐变块本身也是深的）。 */
 :root[data-theme="night"] {
   color-scheme: dark;
 
-  --paper: #000000;
-  --paper-2: #121214;
-  --paper-3: #1a1a1c;
+  --paper: #150e0c;
+  --paper-2: #0b0705;
+  --paper-3: #3a3230;
+  --surface: #201815;
+  --surface-2: #312926;
+  --surface-3: #403835;
+  --line: #2e2725;
+  --line-strong: #564e4c;
+  --line-soft: #211a18;
+  --ink: #efe8e6;
+  --ink-inverse: #0b0d0e;
+  --text: #efe8e6;
+  --text-2: #b2a8a5;
+  --muted: #887e7a;
+  --primary: #d0973c;
+  --primary-dark: #e3aa54;
+  --primary-soft: #3b2c1e;
+  --primary-line: #5d4427;
+  --primary-ink: #dda44a;
+  --accent: #91becf;
+  --accent-dark: #a5cddd;
+  --accent-soft: #333232;
+  --accent-line: #474e51;
 
-  --surface: #1c1c1e;
-  --surface-2: #2c2c2e;
-  --surface-3: #3a3a3c;
-
-  --line: #38383a;
-  --line-strong: #545458;
-  --line-soft: #2a2a2c;
-
-  --ink: #f5f5f7;
-  --ink-inverse: #1a120b;
-  --text: #f5f5f7;
-  --text-2: #c7c7cc;
-  --muted: #98989f;
-
-  --primary: #ff9f5a;
-  --primary-dark: #ffb37a;
-  --primary-soft: #3a2618;
-  --primary-line: #6b4a30;
-  --primary-ink: #ffc79b;
-
-  --accent: #5eead4;
-  --accent-dark: #99f6e4;
-  --accent-soft: #163432;
-  --accent-line: #2f6b64;
-
-  --warn: #f0b354;
-  --warn-soft: #3a2e18;
-  --warn-line: #5e4a2a;
-  --warn-ink: #f7d38c;
-
-  --danger: #ff6b5e;
-  --danger-soft: #3d1d1b;
-  --danger-line: #6e2f2b;
-  --danger-ink: #ff9d94;
-
-  --dot: #ff6b5e;
-  --glow-1: rgba(255, 159, 90, .08);
-  --glow-2: rgba(94, 234, 212, .06);
-  --bar-bg: rgba(28, 28, 30, .82);
-  --scrim: rgba(0, 0, 0, .70);
+  --warn: #e6b062;
+  --warn-soft: #3f3023;
+  --warn-line: #604930;
+  --warn-ink: #e6b062;
+  --danger: #ff7b6e;
+  --danger-soft: #432924;
+  --danger-line: #643831;
+  --danger-ink: #ff8073;
+  --dot: #ff7b6e;
+  /* v6.7.0：支出「较上月」变少用的绿。三块大卡改成中性底之后，
+     原来渐变块上的浅薄荷（--on-grad-down）在白卡上读不出来，换成语义色；
+     红向照旧用 --danger。 */
+  --money-down: #78c79a;
+  /* v6.7.1：主题底 × 主题按钮色的中间值（详见青禾块注释） */
+  --panel: #6b4d26;
+  /* v6.8.1：毛玻璃底（更透的中间色，两档叠渐变 + 高光亮边） */
+  --panel-glass: rgba(107, 77, 38, 0.66);
+  --panel-glass-2: rgba(66, 47, 27, 0.52);
+  --panel-gloss: rgba(255, 255, 255, 0.12);
+  --panel-edge: rgba(255, 255, 255, 0.22);
+  /* v6.8.2：发帖悬浮按钮的毛玻璃（半透明主色两档 + 亮边） */
+  --fab-glass: rgba(208, 151, 60, 0.72);
+  --fab-glass-2: rgba(227, 170, 84, 0.78);
+  --fab-edge: rgba(255, 255, 255, 0.3);
+  --panel-soft: #422f1b;
+  --panel-line: #7f6444;
+  --panel-ink: #faf3f1;
+  --panel-ink-2: #d0c6c1;
+  --panel-accent: #f9be66;
+  --panel-up: #ffb4aa;
+  --panel-down: #87d7a9;
+  --on-solid-ink: #1b1412;
+  --glow-1: rgba(208, 151, 60, 0.06);
+  --glow-2: rgba(145, 190, 207, 0.05);
+  --bar-bg: rgba(32, 24, 21, 0.86);
+  --scrim: rgba(0, 0, 0, 0.72);
   --media: #000000;
-
   --on-primary-wash: rgba(0, 0, 0, .14);
-
-  --shadow-m: 0 10px 28px -14px rgba(0, 0, 0, .60);
-  --shadow-l: 0 28px 64px -22px rgba(0, 0, 0, .78);
+  --glass-cap: rgba(255, 255, 255, .07);
+  --glass-cap-line: rgba(255, 255, 255, .13);
+  --glass-cap-hi: rgba(255, 255, 255, .17);
+  --glass-cap-shade: rgba(0, 0, 0, .46);
+  --elev-1: 0 1px 2px 0 rgba(0, 0, 0, .50);
+  --elev-2: 0 1px 3px 0 rgba(0, 0, 0, .55), 0 1px 2px -1px rgba(0, 0, 0, .50);
+  --elev-3: 0 6px 18px -4px rgba(0, 0, 0, .62), 0 2px 6px -2px rgba(0, 0, 0, .50);
+  --elev-4: 0 20px 48px -14px rgba(0, 0, 0, .78), 0 6px 16px -8px rgba(0, 0, 0, .55);
+  --grad: linear-gradient(150deg, #2d1d04, #63471e);
+  --grad-deep: linear-gradient(165deg, #201302, #2d1d04 58%, #63471e);
+  --dot-todo: #d4b181;
+  --dot-post: #8fb9c9;
+  --dot-bill: #b3a381;
+  --cdot-todo: #d4b181;
+  --cdot-post: #8fb9c9;
+  --cdot-bill: #b3a381;
+  --cell-tint: rgba(255, 255, 255, 0.06);
+  --ring-inv: rgba(255, 255, 255, 0.5);
+  --shadow-tint: rgba(0, 0, 0, 0.55);
 }
 
-/* ── 0.6 兼容别名 ─────────────────────────────────────────────────────
+/* ── 0.7 兼容别名 ─────────────────────────────────────────────────────
    历史规则里出现过这些名字（--bg / --card / --soft / --warn-bg / --expense），
-   统一指到上面的语义色。新代码只写语义名，别名只作「老样式不崩」的保险。 */
-:root,
-:root[data-theme="forest"],
-:root[data-theme="paper"],
-:root[data-theme="ocean"],
-:root[data-theme="night"] {
+   统一指到上面的语义色。新代码只写语义名，别名只作「老样式不崩」的保险。
+   同样只写 :root（理由见 §0.2）。 */
+:root {
   --bg: var(--paper);
   --bg-soft: var(--paper-2);
   --card: var(--surface);
@@ -349,5 +521,12 @@
   --warn-bg: var(--warn-soft);
   --expense: var(--danger);
   --income: var(--accent);
+
+  /* 老规则写的是 --shadow-s / -m / -l，映射到新海拔阶梯 */
+  --shadow-s: var(--elev-1);
+  --shadow-m: var(--elev-3);
+  --shadow-l: var(--elev-4);
+
+  /* 焦点环：老代码写 box-shadow: var(--ring) */
   --ring: 0 0 0 3px var(--primary-soft);
 }

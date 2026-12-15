@@ -289,7 +289,6 @@ const escapeHtml = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-const PRIO_CN = { high: '重要', normal: '普通', low: '稍后' };
 const ACCENTS = {
   todo: { bar: '#d4653f', soft: '#fdeee8', text: '#b8502e' },
   post: { bar: '#3f8f74', soft: '#e8f4ef', text: '#2f7a62' },
@@ -379,7 +378,7 @@ function todoTemplateVars(t, occKey, cfg, advIn) {
       : '',
     来源: Number(t.record_id) > 0 ? '来源：记录本' : '',
     参与人: participants.join('、'),
-    重要程度: PRIO_CN[t.priority] || '普通',
+    /* v6.0.5：重要程度已从表单下线，推送里也不再出现这一行。 */
     备注: t.note || '',
   };
 }
@@ -407,7 +406,6 @@ function todoMailLayoutHtml(t, occKey, cfg, advIn) {
       : null,
     Number(t.record_id) > 0 ? { label: '来源', value: '记录本' } : null,
     participants.length ? { label: '参与人', value: participants.join('、') } : null,
-    { label: '重要程度', value: PRIO_CN[t.priority] || '普通' },
     t.note ? { label: '备注', value: t.note } : null,
   ].filter(Boolean);
   const badge = [

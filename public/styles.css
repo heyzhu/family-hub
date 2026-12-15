@@ -133,6 +133,15 @@ a:hover { color: var(--primary-dark); }
      · 页签切换只换显隐（.hidden），动画只做透明度，不做位移（避免闪烁）
    ═══════════════════════════════════════════════════════════════════════ */
 
+/* v6.0.2：横向 overscroll 一律不交给浏览器 ——
+   Chrome 的「左右滑倒退/前进」会和页签滑动抢同一个手势，
+   关掉之后横滑只归应用自己解释（返回由 back-stack 那段 popstate 接管）。 */
+html, body { overscroll-behavior-x: none; }
+/* v6.0.3：内容区是 .main{max-width; margin:0 auto} 居中的 —— 纵向滚动条出现 / 消失时
+   视口有效宽度差十几像素，居中基准跟着变，整页就横向平移一下（首页「当天聚合」在
+   「有内容 / 没内容」两种高度之间切换时最明显）。stable 让滚动条位置always占着，宽度恒定。 */
+html { scrollbar-gutter: stable; }
+
 .app {
   min-height: 100dvh;
   display: flex;
@@ -242,6 +251,9 @@ a:hover { color: var(--primary-dark); }
    单列居中；下内边距给固定导航让位（--nav-h + 20 + 安全区），
    保证最后一条内容不会被导航压住。 */
 .main {
+  /* v6.0.2：页签入场动画横向位移 46px，视图会比容器宽一点 —— */
+  /* overflow-x: clip 把这点溢出裁掉，既不产生滚动条，也不破坏 sticky 顶部条 */
+  overflow-x: clip;
   max-width: 880px;
   margin: 0 auto;
   padding: 8px 14px calc(var(--nav-h) + 20px + var(--safe-b));
@@ -250,14 +262,16 @@ a:hover { color: var(--primary-dark); }
 .view { display: flex; flex-direction: column; gap: var(--sp-4); }
 /* v5.0.8：左右滑动切换页签 / 子视图的入场动画。
    只动 16px + 透明度，不整屏横移 —— 手机上整屏滑动的掉帧比「没有动画」更难受。 */
-.view.swipe-left { animation: viewSlideLeft .22s var(--ease); }
-.view.swipe-right { animation: viewSlideRight .22s var(--ease); }
+/* v6.0.2：原来只动 16px、0.22s，手机上几乎看不出是在「滑」——
+   现在给到 46px 与 0.3s，方向感明确；曲线用「快出慢收」，收尾不会顿一下。 */
+.view.swipe-left { animation: viewSlideLeft .3s cubic-bezier(.22, .61, .36, 1); }
+.view.swipe-right { animation: viewSlideRight .3s cubic-bezier(.22, .61, .36, 1); }
 @keyframes viewSlideLeft {
-  from { opacity: .55; transform: translateX(16px); }
+  from { opacity: .35; transform: translateX(46px); }
   to { opacity: 1; transform: none; }
 }
 @keyframes viewSlideRight {
-  from { opacity: .55; transform: translateX(-16px); }
+  from { opacity: .35; transform: translateX(-46px); }
   to { opacity: 1; transform: none; }
 }
 #view-moments { gap: 8px; }
@@ -382,8 +396,9 @@ a:hover { color: var(--primary-dark); }
   background: var(--danger-soft);
   border-color: var(--danger-line);
 }
-.btn-primary[data-busy="1"] { --busy-ring: var(--ink-inverse); }
-.btn-danger[data-busy="1"] { --busy-ring: var(--danger-ink); }
+/* ★ 圆环颜色直接写在 ::after 上：主按钮反白、危险按钮墨绿、其余墨色。
+   v6.0.1 之前是「按按钮类型覆写 --busy-ring 变量」——那等于在组件层定义令牌，
+   令牌体检不允许（令牌只住 tokens.css）。改成两条更具体的规则，视觉效果不变。 */
 [data-busy="1"]::after {
   content: "";
   position: absolute;
@@ -392,14 +407,20 @@ a:hover { color: var(--primary-dark); }
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  border: 2px solid var(--busy-ring, var(--text-2));
+  border: 2px solid var(--text-2);
   border-top-color: transparent;
   animation: busySpin .62s linear infinite;
 }
+.btn-primary[data-busy="1"]::after { border-color: var(--ink-inverse); border-top-color: transparent; }
+.btn-danger[data-busy="1"]::after { border-color: var(--danger-ink); border-top-color: transparent; }
 @keyframes busySpin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  /* 关掉动画的人也要看得出「在忙」：留一个静态缺口环 */
-  [data-busy="1"]::after { animation: none; border-top-color: var(--busy-ring, var(--text-2)); opacity: .55; }
+  /* 关掉动画的人也要看得出「在忙」：留一个静态缺口环。
+     ★ border-top-color 必须逐条按按钮类型再写一遍 —— 上面那两条更具体，
+       不加就会被它们盖掉，缺口消失变成一个实心点。 */
+  [data-busy="1"]::after { animation: none; border-top-color: var(--text-2); opacity: .55; }
+  .btn-primary[data-busy="1"]::after { border-top-color: var(--ink-inverse); }
+  .btn-danger[data-busy="1"]::after { border-top-color: var(--danger-ink); }
 }
 
 /* ── 统一线性图标（方案 A）────────────────────────────────────────────
@@ -539,7 +560,7 @@ button:disabled:hover { background: var(--surface); }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 17px;
+  font-size: var(--fs-xl);
   line-height: 1;
   transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
@@ -658,6 +679,30 @@ button:disabled:hover { background: var(--surface); }
   border-radius: var(--r-m);
 }
 .tag-filter .tf-label { font-size: var(--fs-xs); color: var(--muted); margin-right: 2px; }
+/* v6.0.4：动态页的放大镜放进标签框内部右端 —— 原来它浮在框外，
+   像是从框里掉出来的一颗；待办与记录本的放大镜都在白框里，视觉语言要一致。
+   .tf-chips 单独一层：标签多时仍可换行，而按钮永远贴在第一行右端，
+   不会跟着最后一行跑掉。 */
+.tag-filter.tf-with-search { flex-wrap: nowrap; gap: 8px; }
+.tag-filter.tf-with-search .tf-chips {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.tag-filter.tf-with-search .btn-icon {
+  width: 30px;
+  height: 30px;
+  margin-left: auto;
+  align-self: center;
+  border-color: transparent;
+  background: transparent;
+}
+.tag-filter.tf-with-search .btn-icon.on {
+  border-color: var(--primary-line);
+  background: var(--primary-soft);
+}
 /* v4.15.0 需求 6：发帖中这排标签的含义变成「加入这次发布」——
    给标签栏一个淡主色底 + 说明文字变主色，避免同一个按钮两种含义被误读。
    （发帖面板已无独立的「点选已有标签」区，pickChips 已删除） */
@@ -774,10 +819,13 @@ select {
 .set-pane > .field.fld:first-child { margin-top: 0; }
 .field.fld { position: relative; display: block; }
 .field.fld > .fld-inp {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
   width: 100%;
   box-sizing: border-box;
   padding: 13px 12px 5px;
-  min-height: 44px;
+  min-height: var(--h-md);
 }
 .field.fld > textarea.fld-inp { min-height: 84px; padding-top: 15px; }
 .field.fld > .flab {
@@ -1293,7 +1341,7 @@ select.inp-compact { padding-right: 26px; }
   border: none;
   background: transparent;
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: var(--fs-xs);
   line-height: 1;
   border-radius: 7px;
   display: inline-flex;
@@ -1516,73 +1564,38 @@ select.inp-compact { padding-right: 26px; }
 .repeat-list-card .todo:first-of-type { margin-top: 0; }
 
 /* ── 3.12 主题选择（我的 → 外观）─────────────────────────────────────
-   三张卡片并排：色带（真实色板，不靠文字描述）+ 名字 + 一句气质说明。
-   色带里的三个色块写死色值而不是 var() —— 它要展示的是「另外两套主题」
-   长什么样，用当前主题的变量会全都变成同一个颜色。 */
-.theme-wrap { padding: 10px 14px 14px; }
-.theme-grid {
-  display: grid;
-  /* v4.28.12：加了第四套「暖夜」—— 手机 2×2 摆开，宽屏一行四张。
-     三列时卡片宽度刚好能放三张，第四张会被挤到下一行独占三分之一，很别扭。 */
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-4);
-}
-@media (min-width: 560px) {
-  .theme-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-}
-.theme-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-  padding: 9px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-s);
-  background: var(--surface);
-  text-align: left;
-  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease),
-              background-color var(--t-fast) var(--ease);
-}
-.theme-card:hover { border-color: var(--primary-line); background: var(--surface-2); }
-.theme-card.on {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px var(--primary-soft);
-  background: var(--surface);
-}
+   色带（真实色板，不靠文字描述）+ 名字。
+   色带里的三个色块写死色值而不是 var() —— 它要展示的是「另外三套主题」
+   长什么样，用当前主题的变量会全都变成同一个颜色。
+
+   ★ v6.0.5：四套主题压成**一行四张小卡**。原来手机 2×2、色带 40px、
+     每张卡还带一句气质说明，整块占了「我的」页第一屏近三分之一，
+     而它其实只是四个颜色。现在色带 24px、说明文字只留在 title 属性里，
+     一行浏览完，选中只靠「描边 + 勾」表达。 */
+/* v6.6.0：.theme-wrap / .theme-grid / .theme-card / .theme-name / .theme-check / .theme-desc
+   随「我的」页主题卡一起下线（主题改成身份区里的一行小胶囊，见 _design/src/70-me.css 的 .me-theme）。
+   只保留 .theme-swatch —— 它的 f-* 三色定义仍是胶囊左边那条小色带。 */
 .theme-swatch {
   display: flex;
-  height: 40px;
-  border-radius: 9px;
+  height: 24px;
+  border-radius: 6px;
   overflow: hidden;
   border: 1px solid var(--line-soft);
 }
 .theme-swatch i { flex: 1; }
-.theme-swatch.f-forest i:nth-child(1) { background: #15803d; }
-.theme-swatch.f-forest i:nth-child(2) { background: #f3f5f3; }
-.theme-swatch.f-forest i:nth-child(3) { background: #b45309; }
-.theme-swatch.f-paper i:nth-child(1) { background: #c2410c; }
-.theme-swatch.f-paper i:nth-child(2) { background: #f5f3f1; }
-.theme-swatch.f-paper i:nth-child(3) { background: #0f766e; }
-.theme-swatch.f-ocean i:nth-child(1) { background: #0a63e0; }
-.theme-swatch.f-ocean i:nth-child(2) { background: #f4f6f9; }
-.theme-swatch.f-ocean i:nth-child(3) { background: #c2410c; }
-.theme-swatch.f-night i:nth-child(1) { background: #ff9f5a; }
-.theme-swatch.f-night i:nth-child(2) { background: #1c1c1e; }
-.theme-swatch.f-night i:nth-child(3) { background: #5eead4; }
-.theme-name {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  font-size: var(--fs-s);
-  font-weight: 600;
-  color: var(--text);
-}
-.theme-card.on .theme-name { color: var(--primary-ink); }
-.theme-check { font-size: var(--fs-2xs); color: var(--primary); opacity: 0; }
-.theme-card.on .theme-check { opacity: 1; }
-.theme-desc { font-size: var(--fs-2xs); color: var(--muted); line-height: 1.45; }
-
+.theme-swatch.f-qinghe i:nth-child(1) { background: #9f5830; }
+.theme-swatch.f-qinghe i:nth-child(2) { background: #faf5f3; }
+.theme-swatch.f-qinghe i:nth-child(3) { background: #895e3c; }
+.theme-swatch.f-paper i:nth-child(1) { background: #a84d45; }
+.theme-swatch.f-paper i:nth-child(2) { background: #faf5f5; }
+.theme-swatch.f-paper i:nth-child(3) { background: #79681b; }
+.theme-swatch.f-ocean i:nth-child(1) { background: #566ba1; }
+.theme-swatch.f-ocean i:nth-child(2) { background: #f4f6fb; }
+.theme-swatch.f-ocean i:nth-child(3) { background: #596a81; }
+.theme-swatch.f-night i:nth-child(1) { background: #d0973c; }
+.theme-swatch.f-night i:nth-child(2) { background: #150e0c; }
+.theme-swatch.f-night i:nth-child(3) { background: #91becf; }
+/* v6.6.0：.theme-name / .theme-check / .theme-desc 随主题卡下线。 */
 
 /* ═══════════════════════════════════════════════════════════════════════
    §5 页面模块
@@ -1592,55 +1605,70 @@ select.inp-compact { padding-right: 26px; }
 
 /* ── 5.1 登录 / 注册 ─────────────────────────────────────────────────
    全站唯一的「整屏」页面：柔和径向渐变 + 一张居中的白卡。 */
+/* ── 5.1 登录 / 注册（v6.0.1 · 青禾）────────────────────────────────
+   照 quad 青禾的 .auth：整屏深绿渐变，上半交代「这是什么地方」，
+   下半一张白卡承载全部表单 —— 白卡只圆上面两个角，像一张推到顶的纸。
+   ★ 桌面端退成居中卡片（渐变仍铺满整屏），不把白卡拉满 1440px。
+   ★ .field.fld > .fld-inp + .flab 的浮动标签结构原样保留（e2e 有断言）。 */
 .auth {
   min-height: 100dvh;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--sp-8) var(--sp-7) calc(var(--sp-8) + var(--safe-b));
-  background:
-    radial-gradient(120% 80% at 50% -10%, var(--glow-1) 0%, transparent 62%),
-    radial-gradient(90% 60% at 100% 100%, var(--glow-2) 0%, transparent 58%),
-    var(--paper);
+  flex-direction: column;
+  padding: 0;
+  background: var(--grad-deep);
 }
 .auth-card {
   width: 100%;
-  max-width: 396px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--r-l);
-  box-shadow: var(--shadow-m);
-  padding: var(--sp-9) var(--sp-8);
+  max-width: 100%;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
 }
-.auth-brand { text-align: center; margin-bottom: var(--sp-8); }
+.auth-top {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 56px 28px 34px;
+  color: var(--on-solid);
+}
+.auth-brand { text-align: left; margin: 0; }
 .auth-logo {
-  /* v4.28.12：换成图标文件后，56px 里「书本 + 勾选挂牌」的细节已经糊成一团，
-     放大到 64 让轮廓（屋顶 / 书本 / 挂牌）在小屏上也分得出来。 */
   width: 64px;
   height: 64px;
-  margin: 0 auto var(--sp-4);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 0;
+  margin: 0 0 26px;
   border-radius: 22.5%;
-  /* v4.28.12：换成图标文件后不再需要浅色底 —— 图本身就有奶油底色，
-     inset 描边反而会在圆角外圈多一道线。改用外发光式的极淡轮廓，
-     暗色主题下这块奶油色才不会「悬浮」在深色页面上。 */
-  box-shadow: 0 0 0 1px var(--line-soft), var(--shadow-s);
+  background: var(--on-grad-16);
+  box-shadow: none;
 }
-.auth-logo img { display: block; width: 100%; height: 100%; border-radius: 22.5%; }
-/* v4.28.12：顶栏 / 侧栏的品牌图也是 <img>，撑满各自的方块即可。
-   v4.28.16：四处的圆角比例统一 22.5%（容器 + 图片都设，overflow:hidden 不再是唯一保障）。 */
-.topbar-logo img,
-.rail-brand .rb-logo img { display: block; width: 100%; height: 100%; border-radius: 22.5%; }
-.auth-brand h1 { font-size: var(--fs-2xl); font-weight: 700; letter-spacing: .02em; }
-.auth-sub { margin-top: var(--sp-2); font-size: var(--fs-xs); color: var(--muted); }
-.auth-form { margin-top: var(--sp-8); display: flex; flex-direction: column; gap: var(--sp-6); }
+.auth-logo img { border-radius: 22.5%; }
+.auth-brand h1 {
+  font-size: var(--fs-3xl);
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  color: var(--on-solid);
+}
+.auth-sub {
+  margin-top: 12px;
+  font-size: var(--fs-s);
+  line-height: 1.7;
+  color: var(--on-grad-82);
+}
+.auth-btm {
+  flex: none;
+  background: var(--surface);
+  border-radius: 28px 28px 0 0;
+  padding: 22px 24px calc(26px + var(--safe-b));
+}
+.auth-form { margin-top: 16px; display: flex; flex-direction: column; gap: var(--sp-6); }
 .auth-hint { font-size: var(--fs-xs); color: var(--muted); text-align: center; line-height: 1.7; }
-/* v4.26.0：登录页「忘记密码？」入口。
-   做成语境里的文字按钮（不是链接）—— 它不导航，只是打开弹窗，
-   用 <a> 会把地址栏改成 `/` 或触发页面跳转，还会让读屏软件念成「链接」。 */
+/* 「忘记密码？」是打开弹窗的文字按钮，不是链接 —— 用 <a> 会改地址栏并让读屏念成链接 */
 .auth-forgot { margin-top: var(--sp-1); }
 .auth-link {
   background: none;
@@ -1654,6 +1682,26 @@ select.inp-compact { padding-right: 26px; }
 }
 .auth-link:hover { opacity: .82; }
 .auth-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 3px; }
+
+/* 桌面：退成居中卡片，上下两块拼成一张完整的纸 */
+@media (min-width: 640px) {
+  .auth {
+    align-items: center;
+    justify-content: center;
+    padding: 32px 20px;
+  }
+  .auth-card {
+    max-width: 440px;
+    min-height: 0;
+    border-radius: var(--r-l);
+    overflow: hidden;
+    box-shadow: var(--shadow-l);
+    background: var(--surface);
+  }
+  .auth-top { flex: none; padding: 40px 28px 30px; background: var(--grad-deep); }
+  .auth-btm { border-radius: 0; padding-bottom: 26px; }
+}
+
 .auth-error {
   margin-top: var(--sp-6);
   padding: 9px 12px;
@@ -1694,10 +1742,28 @@ select.inp-compact { padding-right: 26px; }
 .cal-jump:hover { color: var(--primary); }
 .cal-jump:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
-.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); }
+/* v6.0.4：月历左侧多一列「第几周」（ISO 周号）。18px 刚好放两位数，
+   窄屏也不至于把日期格挤到放不下农历。表头第一格写「周」当列名。 */
+.cal-week, .cal-grid { display: grid; grid-template-columns: 18px repeat(7, 1fr); }
+.cal-week .cal-wk-h,
+.cal-grid .cal-wk {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  line-height: 1.2;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.cal-week .cal-wk-h { letter-spacing: .06em; }
+/* 周号在深绿卡上，用白系半透明：--muted 是给浅底用的，压在这块渐变上几乎看不见。
+   含今天的那一行是纯白加粗 —— 周号本身就是「现在第几周」，不用再去数。 */
+.cal-grid .cal-wk { color: var(--on-grad-82); }
+.cal-grid .cal-wk.now { color: var(--on-grad); font-weight: 700; }
 .cal-week { padding: 0 var(--sp-3) 2px; }
 .cal-week span { text-align: center; font-size: var(--fs-2xs); color: var(--muted); padding: 3px 0; letter-spacing: .06em; }
-.cal-week span.wk { color: var(--primary); }
+/* 深绿渐变卡上的「--primary」就是深绿本身 —— 周末表头与节日标签压在它上面几乎看不见。 */
+.cal-week span.wk { color: var(--on-grad-82); }
 .cal-grid { padding: 0 var(--sp-3) var(--sp-4); gap: 2px; }
 .cal-grid { position: relative; }
 .cal-cell {
@@ -1725,7 +1791,7 @@ select.inp-compact { padding-right: 26px; }
   text-overflow: ellipsis;
   max-width: 100%;
 }
-.cal-cell .d-sub.fest { color: var(--primary); font-weight: 600; }
+.cal-cell .d-sub.fest { color: var(--on-grad); font-weight: 600; }
 .cal-cell.other { opacity: .36; }
 .cal-cell.today .d-num {
   color: var(--primary);
@@ -1748,14 +1814,14 @@ select.inp-compact { padding-right: 26px; }
 .cal-cell.selected .dots i.done { background: var(--on-primary-wash); }
 .cal-tip { font-size: var(--fs-2xs); color: var(--muted); text-align: center; padding: 0 var(--sp-3) var(--sp-3); }
 /* 月份切换动画：新月份从「滑来的方向」淡入（方向与手指一致） */
-.cal-grid.anim-left { animation: calSlideLeft .28s var(--ease); }
-.cal-grid.anim-right { animation: calSlideRight .28s var(--ease); }
+.cal-grid.anim-left { animation: calSlideLeft .32s cubic-bezier(.22, .61, .36, 1); }
+.cal-grid.anim-right { animation: calSlideRight .32s cubic-bezier(.22, .61, .36, 1); }
 @keyframes calSlideLeft {
-  from { opacity: .4; transform: translateX(20px); }
+  from { opacity: .3; transform: translateX(52px); }
   to { opacity: 1; transform: translateX(0); }
 }
 @keyframes calSlideRight {
-  from { opacity: .4; transform: translateX(-20px); }
+  from { opacity: .3; transform: translateX(-52px); }
   to { opacity: 1; transform: translateX(0); }
 }
 
@@ -1913,7 +1979,7 @@ select.inp-compact { padding-right: 26px; }
   padding: 0 4px;
   border-radius: 5px;
   /* 12px 是「emoji 还认得出形状」的下限：11px 时 ⏰ 🔁 会糊成色块 */
-  font-size: 12px;
+  font-size: var(--fs-xs);
   line-height: 1;
   background: transparent;
   color: var(--muted);
@@ -1967,7 +2033,7 @@ select.inp-compact { padding-right: 26px; }
   display: flex;
   flex-wrap: wrap;
   gap: 0 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-2xs);
   line-height: 16px;
   color: var(--text-2);
   white-space: normal;
@@ -1993,7 +2059,7 @@ select.inp-compact { padding-right: 26px; }
   word-break: break-word;
 }
 .t-tags { display: none; }
-.todo .badge { font-size: 11px; padding: 0; background: none; }
+.todo .badge { font-size: var(--fs-2xs); padding: 0; background: none; }
 .todo .badge.repeat { color: var(--primary); }
 .todo .badge.urge { color: var(--warn); }
 .todo .badge.priv { color: var(--warn); }
@@ -2087,7 +2153,7 @@ select.inp-compact { padding-right: 26px; }
    不是徽标、不占按钮位：它是一句说明，读的时候不该抢筛选按钮的注意力。 */
 .todo-count-mini {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--fs-2xs);
   line-height: 1.4;
   color: var(--muted);
   white-space: nowrap;
@@ -2109,7 +2175,7 @@ select.inp-compact { padding-right: 26px; }
   border-radius: var(--r-s);
   background: var(--surface);
   color: var(--text-2);
-  font-size: 15px;
+  font-size: var(--fs-l);
   line-height: 1;
   cursor: pointer;
 }
@@ -2151,19 +2217,8 @@ input, select, textarea { max-width: 100%; box-sizing: border-box; }
   /* 「未完成 X / 共 Y」在 320px 上收一档，别把放大镜挤下去 */
   .todo-count-mini { font-size: 10.5px; }
 }
-/* v4.28.8 / v4.28.9：待办双视图切换条。
-   v4.28.9 需求 1：**移动端也要铺满整行** ——
-   以前这里是「整组靠右、按钮按文字宽度」，于是左边永远留一截空白；
-   现在分段选择框吃掉剩余宽度、两项等分，`✍️ 待办` 贴在右端。 */
-.todo-view-tools .list-tools {
-  margin-bottom: 0;
-  flex-wrap: nowrap;
-  justify-content: flex-start;
-  gap: var(--sp-2);
-}
-.todo-view-tools .seg-mini { flex: 1 1 auto; max-width: none; min-width: 0; }
-.todo-view-tools .seg-mini button { flex: 1 1 0; padding: 0 10px; }
-.todo-view-tools [data-act="todo-new"] { flex: none; }
+/* v6.0.2：待办页那张「只有一颗 ＋ 待办」的工具条卡整块删掉了，
+   入口改成右下角悬浮 ＋（.fab-layer）—— 这段样式随之作废。 */
 
 /* v4.28.9 需求 6 / 8：标签行、分类行 + 右侧放大镜。
    放大镜放在**外层**（align-items: flex-start）而不是 chips 内部：
@@ -2219,9 +2274,8 @@ input, select, textarea { max-width: 100%; box-sizing: border-box; }
 /* 正文框：4 行起（发帖是「写一段话」，比待办事项更需要空间） */
 .field.fld.compose-text-field > textarea.fld-inp { min-height: 118px; line-height: 22px; }
 
-/* 待办双视图显隐（两种视图的 DOM 都常驻，切换不重建 → 输入态与分页进度都保留） */
-#view-calendar.todo-mode-list .cal-only { display: none; }
-#view-calendar.todo-mode-calendar .list-only { display: none; }
+/* v6.0.2：待办页只剩列表一种视图 —— 原来 list / calendar 双视图的显隐规则随之删除。
+   .list-only 这个类名仍留在 DOM 上（复选 / 分页的锚点），只是不再有对应的显隐规则。 */
 
 /* ── 5.3.1 待办表单（v4.12.0 重排后的新结构）──────────────────────────
    表单字段多了以后，「哪些是一组」比「哪些是必填」更影响可读性：
@@ -2836,11 +2890,11 @@ body.is-img-drag .thumb { touch-action: none; }
 .draft-bar button.drop { color: var(--muted); font-weight: 400; }
 
 /* ── 5.5 记录本 ──────────────────────────────────────────────────────
-   列表卡片严格等高（134px）：标题一行 + 正文两行 + 底部信息，
-   超出裁切，图片走 56px 缩略图 —— 长短不一会把整页节奏拉乱。 */
+   v6.4.0 需求 6：列表只留「标题 + 一行元信息」—— 正文摘要与缩略图都搬进详情页，
+   卡片高度随内容走（不定高 134，也不再裁切文字）。 */
 .rec {
   position: relative;
-  height: 134px;
+  height: auto;
   padding: 12px 14px;
   margin-bottom: 0;
   display: flex;
@@ -2866,39 +2920,9 @@ body.is-img-drag .thumb { touch-action: none; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.rec-main { display: flex; gap: var(--sp-4); margin-top: 5px; flex: 1; min-height: 0; }
-.rec-clip { flex: 1; min-width: 0; overflow: hidden; }
-.rec-clip,
-.rec-clip .rec-body {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  max-height: 44px;
-  line-height: 22px;
-}
-.rec-clip .rec-body { margin-top: 0; }
-.rec-clip .rec-check { padding: 0; }
-.rec-clip .rec-check .tick { margin-top: 1px; }
 .rec-body { font-size: var(--fs-s); color: var(--text-2); word-break: break-word; }
 .rec-body.rec-empty { color: var(--muted); font-style: italic; }
 .rec-text { white-space: pre-wrap; }
-.rec-thumbs { flex: none; display: flex; gap: 5px; align-items: flex-start; }
-.rec-thumbs img {
-  width: 56px;
-  height: 56px;
-  object-fit: cover;
-  border-radius: var(--r-xs);
-  border: 1px solid var(--line);
-  background: var(--surface-3);
-  display: block;
-  cursor: zoom-in;
-}
-.rec-thumb-more { font-size: var(--fs-2xs); color: var(--muted); align-self: flex-end; }
-/* v4.17.0 需求 2：列表卡片缩略图分两组 —— 左「正文图片」、右「图片附件」，
-   中间一条虚线分隔；各自最多 2 张（+N 溢出提示在各自组内） */
-.rec-thumbs-cols { flex: none; display: flex; gap: var(--sp-3); align-items: flex-start; }
-.rec-thumbs-att { padding-left: var(--sp-3); border-left: 1px dashed var(--line-soft); }
 .rec-check { display: flex; align-items: flex-start; gap: var(--sp-3); padding: 2px 0; cursor: pointer; }
 .rec-check .tick {
   width: 19px;
@@ -3003,8 +3027,6 @@ body.is-img-drag .thumb { touch-action: none; }
 /* 记录本锁屏 */
 .lock-card { text-align: center; padding: 40px 22px; }
 .lock-card .lock-icon { font-size: 44px; line-height: 1; }
-.lock-card .lock-title { font-weight: 700; font-size: var(--fs-xl); margin: var(--sp-5) 0 var(--sp-2); }
-.lock-card .lock-hint { font-size: var(--fs-s); color: var(--muted); margin-bottom: var(--sp-7); line-height: 1.7; }
 .lock-card input[type="password"] {
   width: 100%;
   max-width: 260px;
@@ -3115,7 +3137,7 @@ body.is-img-drag .thumb { touch-action: none; }
   border: 1px solid var(--line);
   border-radius: 50%;
   background-color: var(--surface-2);
-  font-size: 17px;
+  font-size: var(--fs-xl);
   line-height: 1;
   cursor: pointer;
   transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
@@ -3139,9 +3161,6 @@ body.is-img-drag .thumb { touch-action: none; }
 .br-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .br-ops { flex: none; display: flex; gap: var(--sp-2); }
 .br-lock { flex: none; font-size: var(--fs-s); opacity: .4; }
-.bill-cal-card { padding: 0; }
-.bill-cal-day .bill-row { border-bottom: 1px solid var(--line); }
-.bill-cal-day .bill-row:last-child { border-bottom: 0; }
 /* 日历格子里的金额与笔数：金额用支出色（与明细一致），选中格反白 */
 .cal-cell .d-amt {
   font-size: 10.5px;
@@ -3209,15 +3228,6 @@ body.is-img-drag .thumb { touch-action: none; }
   font-size: var(--fs-s);
 }
 .stat-range-dates > .sr-dash { color: var(--muted); flex: none; }
-/* v4.12.0 需求 3：统计页顶部的「筛选查看 / 日历查看」工具条。
-   与待办页的 .todo-view-tools 同一套排布：左边分段、右边一句说明。 */
-.stats-view-tools { display: flex; flex-direction: column; gap: var(--sp-2); }
-.stats-view-tools .list-tools { margin-bottom: 0; width: 100%; }
-/* ★ v4.14.0 需求 7：这里原来是 `max-width: 220px` —— 手机上两个按钮挤在左边，
-   右边一大条空白，看起来像「没铺满」。改成等分铺满整行：
-   分段容器不再限宽，两个按钮各占一半（.segmented button 本身就是 flex:1）。 */
-.stats-view-tools .seg-mini { flex: 1 1 auto; max-width: none; width: 100%; }
-.stats-view-tools .seg-mini button { flex: 1 1 0; min-width: 0; }
 .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); margin-top: var(--sp-4); }
 .stat-box {
   padding: 10px 12px;
@@ -3392,7 +3402,6 @@ body.is-img-drag .thumb { touch-action: none; }
 /* v4.28.2 需求 3：成员人数后面跟一句操作提示（管理员点头像可看该成员的配置）。
    提示与标题同一行、次要色、字重正常 —— 是「怎么用」的说明，不是第二个标题。 */
 .sub-head-row { display: flex; align-items: baseline; gap: var(--sp-2); flex-wrap: wrap; }
-.sub-head-hint { font-weight: 400; letter-spacing: 0; color: var(--muted); opacity: .9; }
 /* 推送配置里「勾上才展开」的详细配置：左边一条淡竖线表示从属关系 */
 .push-sub { margin-top: var(--sp-2); padding-left: var(--sp-3); border-left: 2px solid var(--primary-soft); }
 
@@ -3949,35 +3958,6 @@ body.is-img-drag .thumb { touch-action: none; }
 /* 旧写法兼容：早期规则里用过 #lightbox img */
 #lightbox img { max-width: 100%; max-height: 92vh; border-radius: var(--r-s); }
 
-/* ── 4.5 图片长按菜单 ──────────────────────────────────────────────── */
-#img-menu {
-  position: fixed;
-  z-index: 2100;
-  min-width: 152px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--r-m);
-  box-shadow: var(--shadow-l);
-  padding: 5px;
-  display: flex;
-  flex-direction: column;
-}
-#img-menu button {
-  display: block;
-  width: 100%;
-  text-align: left;
-  border: none;
-  background: none;
-  padding: 11px 13px;
-  font-size: var(--fs-m);
-  border-radius: var(--r-s);
-  cursor: pointer;
-  color: var(--text);
-  transition: background-color var(--t-fast) var(--ease);
-}
-#img-menu button:hover { background: var(--surface-2); }
-#img-menu button + button { margin-top: 1px; }
-
 /* ═══════════════════════════════════════════════════════════════════════
    §6 状态与工具类
    ═══════════════════════════════════════════════════════════════════════ */
@@ -4376,3 +4356,1785 @@ body.kb-active .main { padding-bottom: calc(var(--kb, 0px) + 40px); }
 .push-log.fail .pl-ok { color: var(--danger); }
 .pl-sub { margin-top: 3px; font-size: var(--fs-xs); color: var(--muted); }
 .pl-detail { margin-top: 3px; font-size: var(--fs-xs); color: var(--danger); word-break: break-word; }
+
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §8 v6.0.1 · 青禾外壳
+   ---------------------------------------------------------------------
+   demo 的手机骨架是「状态栏 → 顶部图标胶囊条 → 滚动内容（含页面标题）」，
+   没有底部导航。这里在不改 DOM 的前提下把形态换过去：
+     · .topbar 退成一行极简品牌条（透明、无边框、不吸顶）
+     · #tabbar 从「底部 fixed」改成「顶部 sticky 胶囊条」，选中项铺深绿渐变
+     · .main 不再为底部导航留 76px 空白
+   ★ 768px 以上保持原来的悬浮胶囊 / 桌面侧栏 —— demo 只有手机稿，
+     大屏沿用侧栏更合理，也避免把桌面布局改坏。
+   ★ 顺序用 order 控制而不是挪 DOM：#tabbar 在 index.html 里位于 .main 之后。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+@media (max-width: 767px) {
+  .app { gap: 0; }
+
+  /* v6.0.3：手机端不显示顶栏 —— 顶部已经是一条导航胶囊，再加一条品牌条就是两条带子。
+     站名由浏览器标题与启动页承担；PC 端（≥768px）才把 logo + 站名放回最顶上。 */
+  .topbar { display: none; }
+
+  /* 顶部胶囊导航 */
+  .tabbar {
+    order: 1;
+    position: sticky;
+    top: 0;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    transform: none;
+    z-index: 40;
+    width: auto;
+    margin: 0 12px 8px;
+    padding: 5px;
+    gap: 3px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--surface-2);
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .tabbar button {
+    min-width: 44px;
+    min-height: 48px;
+    padding: 6px 0 7px;
+    border-radius: 12px;
+    gap: 3px;
+    color: var(--muted);
+    font-size: 10px;
+    transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+  }
+  .tabbar button:active { transform: scale(.96); }
+  .tabbar button .ti { width: 19px; height: 19px; opacity: 1; }
+  .tabbar button .ti svg { width: 19px; height: 19px; stroke-width: 1.9; }
+  .tabbar button.on {
+    color: var(--on-grad);
+    font-weight: 600;
+    background: var(--grad);
+    box-shadow: 0 10px 22px -12px var(--shadow-tint);
+  }
+  /* 红点跟着胶囊走：原来贴在底部图标右上角，现在贴胶囊右上角 */
+  #tabbar button.has-dot::after {
+    top: 8px;
+    left: auto;
+    right: 14px;
+    margin-left: 0;
+    box-shadow: 0 0 0 2px var(--surface-2);
+  }
+
+  /* 内容区：不再给底部导航让位，改成常规页边距 */
+  .main {
+    order: 2;
+    padding: 4px 16px calc(28px + var(--safe-b));
+  }
+  .view { gap: 12px; }
+}
+
+/* 键盘弹出时不再需要隐藏导航（它已经在顶部了），但保留原有规则不影响布局 */
+@media (max-width: 767px) {
+  body.kb-active .tabbar { display: flex; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §9 v6.0.1 · 待办精修（照 demo 的 .card > .li）
+   ---------------------------------------------------------------------
+   只改「看起来怎样」：勾选框由圆变方（22px / 圆角 6）、行更紧凑、
+   标题 13.5/600、元信息降到 11px 并退成 muted，分组标题后面补一条横线。
+   ★ 不动 .todo / .t-body / .todo-corner / data-act 任何一处结构。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* 行：从「72px 起的松散卡」收到 demo 的紧凑行 */
+.todo {
+  /* 56 是「一行标题 + 一行元信息」的下限；三行内容自然高 ~82，会自己长高 */
+  min-height: 56px;
+  padding: 12px 14px 12px;
+  gap: 12px;
+  border-radius: 0;
+}
+.todo + .todo {
+  margin-top: 0;
+  box-shadow: none;
+  border-top: 1px solid var(--line-soft);
+}
+.todo:first-child { border-top: 0; }
+.todo:hover { background: var(--surface-2); border-radius: 12px; }
+
+/* 勾选框：demo 的 .ck —— 22px 方块，圆角 6，选中铺主色 + 白勾 */
+.tick {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1.5px solid var(--line-strong);
+  margin-top: 1px;
+  font-size: var(--fs-xs);
+}
+.todo.done .tick {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-solid);
+}
+.tick:hover { border-color: var(--primary); }
+.tick-static {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  color: var(--muted);
+  background: var(--surface-2);
+}
+.tick-static:hover { border-color: var(--line-strong); }
+.tick-closed {
+  background: var(--primary);
+  border-color: var(--primary);
+  border-style: solid;
+  color: var(--on-solid);
+}
+
+/* 三行文字：标题更实、元信息更轻 */
+.t-title {
+  font-size: var(--fs-s);
+  font-weight: 600;
+  line-height: 20px;
+}
+.t-meta {
+  font-size: var(--fs-2xs);
+  line-height: 17px;
+  color: var(--muted);
+  gap: 0 7px;
+  margin-top: 3px;
+}
+.t-note {
+  font-size: var(--fs-2xs);
+  line-height: 17px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+.t-body { gap: 0; }
+
+/* 元信息里的徽标跟着收敛：不再是彩色小胶囊，等宽小字 */
+.t-meta .badge {
+  background: transparent;
+  padding: 0;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--muted);
+}
+.t-meta .badge.expired { color: var(--danger); }
+.t-meta .badge.urge { color: var(--warn); }
+.t-meta .next-remind { color: var(--text-2); }
+.t-meta .rep-time { color: var(--muted); }
+
+/* 分组标题：demo 的 .group-h —— 小字 + 后面一条横线 */
+.todo-group + .todo-group { margin-top: var(--sp-6); }
+.todo-group-head {
+  padding: 2px 2px 8px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--muted);
+  gap: 8px;
+}
+.todo-group-head::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line-soft);
+}
+.todo-group[data-group="over"] .todo-group-head { color: var(--danger); }
+.todo-group-n { color: var(--muted); opacity: 1; font-weight: 500; }
+
+/* 列表卡：内边距与 demo 的 .card 对齐（15px），列表贴边更透气 */
+.todo-list-card { padding: 12px 6px 8px; }
+.todo-filter-row { padding: 0 8px 10px; }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §10 v6.0.1 · 通用精修（照 demo 的 .me-hero / .card / .chip / .segmented）
+   ---------------------------------------------------------------------
+   三处最影响观感的地方：
+     ① 「我的」身份区从「贴在底色上的一行字」升成 demo 的深绿渐变大卡；
+     ② 记账页的聊天区原来铺 surface-2 灰底 + 220px 最小高 —— 一整块灰绿把首屏压死；
+     ③ 分段控件原来是「灰底 + 白块」，在浅底页面上比内容还重。
+   ★ 全部只改样式，不动任何 DOM 与 data-act。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ① 身份卡：深绿渐变（demo .me-hero） */
+.page-hero.me-hero {
+  margin: 10px 0 14px;
+  padding: 18px 18px 20px;
+  border-radius: var(--r-m);
+  background: var(--grad);
+  box-shadow: 0 20px 38px -24px var(--shadow-tint);
+  color: var(--on-grad);
+}
+.me-hero .me-head { align-items: center; gap: 14px; }
+.me-hero .hero-title { color: var(--on-grad); font-size: 21px; font-weight: 700; letter-spacing: -.01em; }
+.me-hero .hero-sub { color: var(--on-grad-82); margin-top: 6px; }
+.me-hero .me-handle { color: var(--on-grad-82); }
+.me-hero .badge {
+  background: var(--on-grad-20);
+  color: var(--on-grad);
+  border-color: transparent;
+}
+.me-hero .badge .ico { color: var(--on-grad); }
+.me-hero .me-avatar {
+  border: 2px solid var(--on-grad-52);
+  box-shadow: none;
+}
+.me-hero .avatar-pen { background: var(--on-grad-24); color: var(--on-grad); }
+
+/* ② 记账：聊天区回到白卡里，不再是一整块灰绿 */
+.bill-chat-card { padding: 0; overflow: clip; }
+.bill-chat {
+  background: transparent;
+  min-height: 0;
+  max-height: min(46dvh, 360px);
+  padding: 16px 16px 6px;
+  border-radius: 0;
+}
+.bubble.sys .bubble-text {
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+  border: 1px solid var(--primary-line);
+  border-radius: 14px;
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+.bubble.me .bubble-text {
+  background: var(--primary);
+  color: var(--on-solid);
+  border-radius: 14px 14px 5px 14px;
+  font-size: var(--fs-xs);
+}
+.bill-quick {
+  padding: 6px 16px 10px;
+  gap: 6px;
+  background: transparent;
+}
+.bill-quick .chip { min-height: 30px; padding: 5px 11px; font-size: var(--fs-2xs); }
+.bill-input-row {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--line-soft);
+  gap: 8px;
+}
+.bill-input {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  padding: 10px 14px;
+  font-size: var(--fs-xs);
+}
+.bill-input:focus { border-color: var(--primary); background: var(--surface); }
+.bill-hint {
+  padding: 0 16px 12px;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/* ③ 分段控件：浅底无描边，选中才铺白 —— 不再当一块实心色板 */
+.segmented {
+  background: var(--surface-2);
+  border: 0;
+  box-shadow: none;
+  padding: 3px;
+  border-radius: 12px;
+}
+.segmented button {
+  border-radius: 9px;
+  min-height: 34px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.segmented button.on {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-s);
+}
+
+/* 卡片统一：15px 内边距 + 20 圆角，和 demo 的 .card 一致 */
+.card { border-radius: var(--r-m); padding: 15px; }
+
+/* 胶囊：demo 的 .chip —— 34px 高、浅底、无描边，选中铺主色 */
+.chip-row { gap: 7px; }
+.chip {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid transparent;
+  font-size: var(--fs-2xs);
+}
+.chip.on {
+  background: var(--primary);
+  color: var(--on-solid);
+  border-color: var(--primary);
+  font-weight: 600;
+}
+
+/* 按钮：demo 的 .btn —— 圆角 11、主色实底 */
+.btn-primary, .btn-soft, .btn-ghost, .btn-danger { border-radius: 11px; }
+
+/* v6.0.1：重写登录页样式时这条被误删过（顶栏/侧栏品牌图与登录 logo 同源同圆角），补回 */
+.topbar-logo img,
+.rail-brand .rb-logo img { display: block; width: 100%; height: 100%; border-radius: 22.5%; }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §11 v6.0.1 · 青禾收口（照 quad/1-核心-青禾.html 的组件语言）
+   ---------------------------------------------------------------------
+   这一节只做三件事，全部是「补造型」而不是「改结构」：
+     ① 月历从白卡升成 demo 的 .cal-hero —— 深绿渐变卡 + 半透明格子 + 选中反白；
+     ② 记账首屏补上 .stat-card（本月支出），把「金额」提到第一眼；
+     ③ 「我的」身份卡里补 .mh-grid 三格概览。
+   ★ 渐变块上的白字白线一律走 --on-grad / --on-grad-82 / --on-grad-16 这一族令牌
+     （它们恒定，不随主题翻转）—— 直接写 #fff 会被令牌体检判为裸色值。
+   ★ 四套主题共用同一套形状：换主题只换 --grad / --paper / --primary，
+     形状与留白不变，所以这里没有一处 @media 按主题分支。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── 11.1 月历：深绿渐变月卡（demo .cal-hero）──────────────────────── */
+.cal-hero {
+  background: var(--grad-deep);
+  border-color: transparent;
+  border-radius: var(--r-l);
+  color: var(--on-grad);
+  padding: 4px 4px 6px;
+  box-shadow: 0 18px 34px -20px var(--shadow-tint);
+}
+.cal-hero .cal-head { padding: 12px 12px 6px; }
+.cal-hero .cal-title b,
+.cal-hero .cal-jump { color: var(--on-grad); }
+.cal-hero .cal-jump:hover { color: var(--on-grad); opacity: .82; }
+.cal-hero .cal-title span { color: var(--on-grad-82); }
+.cal-hero .cal-nav .icon-btn,
+.cal-hero .cal-nav .btn-ghost,
+.cal-hero .cal-nav .btn-soft {
+  background: var(--on-grad-16);
+  border-color: transparent;
+  color: var(--on-grad);
+  border-radius: var(--r-xs);
+}
+.cal-hero .cal-week span { color: var(--on-grad-82); letter-spacing: .06em; }
+.cal-hero .cal-week span.wk { color: var(--on-grad); }
+.cal-hero .cal-grid { gap: 3px; padding: 0 8px 10px; }
+
+/* 格子：demo 的 .ucell —— 11px 圆角 + 半透明白底；上月/下月透明并把透明度压到 .28 */
+.cal-hero .cal-cell {
+  background: var(--cell-tint);
+  border-radius: 11px;
+  min-height: 52px;
+  color: var(--on-grad);
+}
+.cal-hero .cal-cell:hover { background: var(--on-grad-24); }
+.cal-hero .cal-cell.other { background: transparent; opacity: .28; }
+.cal-hero .cal-cell .d-num { color: var(--on-grad); }
+.cal-hero .cal-cell .d-sub { color: var(--on-grad-82); }
+/* 节日/节气用暖琥珀（--cdot-bill）—— 深绿底上唯一还能一眼认出来的暖色 */
+.cal-hero .cal-cell .d-sub.fest { color: var(--cdot-bill); }
+/* 今天：只描一圈内白框（demo 的 inset 1.5px --ring-inv），不填底，和选中态区分开 */
+.cal-hero .cal-cell.today:not(.selected) { box-shadow: inset 0 0 0 1.5px var(--ring-inv); }
+.cal-hero .cal-cell.today .d-num {
+  width: auto;
+  height: auto;
+  background: transparent;
+  border-radius: 0;
+  color: var(--on-grad);
+}
+/* 选中：整格翻成纯白卡 + 主色字（demo .ucell.selected） */
+.cal-hero .cal-cell.selected {
+  background: var(--surface);
+  box-shadow: 0 6px 14px -6px var(--shadow-tint);
+}
+.cal-hero .cal-cell.selected .d-num,
+.cal-hero .cal-cell.selected .d-sub { color: var(--primary); }
+.cal-hero .cal-cell.selected.today .d-num {
+  background: transparent;
+  color: var(--primary);
+}
+/* 三色标记点：demo 的 .uc-dots —— 圆点（待办）/ 菱形（动态）/ 圆角方（账目） */
+.cal-hero .dots { height: 6px; gap: 3px; }
+.cal-hero .dots i { width: 5px; height: 5px; background: var(--cdot-todo); }
+.cal-hero .dots i.done { background: var(--on-primary-wash); }
+.cal-hero .cal-cell.selected .dots i { background: var(--primary); }
+.cal-hero .cal-cell.selected .dots i.done { background: var(--primary-line); }
+.cal-hero .cal-tip { color: var(--on-grad-82); }
+
+/* 动态日历的每日条数徽标：深底上要反白，白边也换成半透明，免得在格子上凿一圈白洞 */
+.cal-hero .pcal .pcount {
+  background: var(--on-grad-20);
+  color: var(--on-grad);
+  box-shadow: none;
+}
+.cal-hero .cal-cell.selected.pcal .pcount { background: var(--primary-soft); color: var(--primary-ink); }
+.cal-hero .cal-cell.today.pcal .pcount { background: var(--on-grad-24); }
+
+/* ── 11.2 记账：本月支出渐变卡（demo .stat-card）────────────────────── */
+.stat-card {
+  background: var(--grad-deep);
+  border-radius: var(--r-m);
+  padding: 17px;
+  margin-bottom: 12px;
+  color: var(--on-grad);
+  box-shadow: 0 18px 34px -20px var(--shadow-tint);
+}
+.stat-card .sc-l { font-size: var(--fs-2xs); color: var(--on-grad-82); letter-spacing: .04em; }
+.stat-card .sc-v {
+  margin-top: 5px;
+  font-size: 29px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+.stat-card .sc-row {
+  display: flex;
+  gap: 18px;
+  margin-top: 14px;
+  font-size: var(--fs-2xs);
+  color: var(--on-grad-82);
+}
+.stat-card .sc-row b {
+  display: block;
+  margin-top: 3px;
+  font-size: var(--fs-m);
+  font-weight: 600;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 11.3 「我的」身份卡：三格概览（demo .mh-grid）──────────────────── */
+.mh-grid { display: flex; gap: 8px; margin-top: 15px; }
+.mh-grid div {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 6px;
+  border-radius: var(--r-s);
+  background: var(--on-grad-16);
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--on-grad-82);
+  line-height: 1.4;
+}
+.mh-grid b {
+  display: block;
+  margin-bottom: 3px;
+  font-size: var(--fs-l);
+  font-weight: 700;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 身份卡里的账号：§6 的 `.me-head .who .me-handle` 是 3 个类，
+   深底上要吃到 --on-grad-82 必须同深度且排在它后面 —— 否则 @mama 会是一片深灰，
+   压在深绿渐变上基本看不见（v6.0.1 实测就是这个现象）。 */
+.me-head .who .me-handle { color: var(--on-grad-82); }
+
+/* ── 11.4 动态卡：贴 demo 的 .post（15px 内边距 / 15px 正文 / 14 图片圆角）── */
+.post {
+  padding: 15px;
+  border-radius: var(--r-m);
+  box-shadow: var(--shadow-s);
+}
+.post-content { margin-top: 10px; font-size: var(--fs-l); line-height: 1.6; }
+.post-imgs { margin-top: 10px; gap: 6px; }
+.post-imgs img { border-radius: var(--r-media); }
+.post-tags .badge,
+.post .post-tags span {
+  background: var(--surface-2);
+  color: var(--text-2);
+  border-radius: var(--r-pill);
+  padding: 3px 9px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §12 v6.0.1 · 动态 / 记录本 两页照 demo 重构 + 详情页
+   ---------------------------------------------------------------------
+   这一节包含四组东西：
+     ① 页头 .pg-head（标题 + 一句 + 右侧分段）—— 两页共用；
+     ② 动态：两列瀑布流 .masonry / .mcard，右下悬浮＋ .fab；
+     ③ 记录本：一张卡里的 .li 紧凑行，分类胶囊 .pill，勾选进度条 .rec-prog；
+     ④ 详情页：.detail-bar（返回 + 标题）、.detail-acts（置顶 / 编辑）。
+   ★ 所有颜色走令牌，渐变深底上的白字走 --on-grad 一族 —— 令牌体检要求
+     组件层零裸色值，这里一条 #fff / rgb() 都不写。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── 12.1 页头（demo .pg-head）─────────────────────────────────────── */
+.pg-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 0 14px;
+}
+.pg-h-l { min-width: 0; }
+.pg-head h1 {
+  font-size: 23px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  color: var(--text);
+}
+.pg-head p { margin-top: 5px; font-size: var(--fs-2xs); color: var(--muted); }
+.pg-right { display: flex; align-items: center; gap: 8px; flex: none; }
+/* 页头里的分段要收窄：默认 .seg-mini 是 flex:1（工具条里要撑满），
+   放到页头右侧会把标题挤没。 */
+.pg-right > .segmented { flex: none; width: auto; padding: 3px; }
+.pg-right > .segmented button { flex: 0 0 auto; min-height: 28px; padding: 4px 10px; font-size: var(--fs-2xs); }
+
+/* ── 12.2 动态：瀑布流（demo .masonry / .mcard）──────────────────────── */
+/* v6.8.0 需求 1：CSS columns 是按「先下后右」灌的 —— 最新一条在最左列顶上，
+   第二条在它下面，用户读起来是竖着的。改成 JS 分列（见 app.js 的 masonryHtml），
+   DOM 顺序 = 从左到右、从上到下，最新帖子先出现在左上角，再往右排。
+   v6.8.2 需求 2：grid 的行高由「这一行最高的那张卡」决定，矮卡下面会凭空多出
+   一段空白，同一列的上下间距看起来忽大忽小。改成 flex + 每列一个纵向容器，
+   列内间距恒为 gap，左右列互不牵制。 */
+.masonry {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.mcol {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcard {
+  position: relative;
+  margin: 0;
+  border-radius: var(--r-m);
+  background: var(--surface);
+  box-shadow: var(--shadow-s), inset 0 0 0 1px var(--line);
+  overflow: hidden;
+  cursor: pointer;
+  transition: box-shadow var(--t-fast) var(--ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.mcard:hover { box-shadow: var(--shadow-s), inset 0 0 0 1px var(--line-strong); }
+.mcard:active { transform: scale(.988); }
+.mcard:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.mcard .mimg {
+  height: 96px;
+  background-size: cover;
+  background-position: center;
+  background-color: var(--surface-2);
+}
+/* 只有视频没有图的卡：一块压暗的播放面，不至于空着一条灰条 */
+.mcard .mimg.mvid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--grad-deep);
+  background-size: cover;
+  background-position: center;
+  color: var(--on-grad);
+}
+.mvid-play, .mvid-n { text-shadow: 0 1px 3px var(--shadow-tint); }
+.mvid-play {
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  background: var(--on-grad-24);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 9px; padding-left: 1px;
+}
+.mvid-n { font-size: 10.5px; color: var(--on-grad-82); }
+
+.mimg-more {
+  position: absolute;
+  top: 8px; right: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--on-grad-24);
+  color: var(--on-grad);
+  font-size: 9.5px;
+  font-weight: 600;
+  backdrop-filter: blur(4px);
+}
+
+.mcard .mbody { padding: 10px 11px 11px; }
+.mcard .mwho { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mcard .mwho .avatar { width: 22px; height: 22px; font-size: 10px; box-shadow: none; }
+.mcard .mname {
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcard .mwho small { margin-left: auto; font-size: 10px; color: var(--muted); flex: none; }
+
+.mcard .mtext {
+  margin-top: 7px;
+  font-size: var(--fs-2xs);
+  line-height: 1.55;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.mcard .mtext-empty { color: var(--muted); }
+.mcard .mtags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.mcard .mtags span { font-size: 9.5px; color: var(--primary-ink); }
+
+/* 卡片里的可见性徽标要缩到跟小字一档，否则在 160px 宽的卡里像块牌子 */
+.mcard > .mbody > .badge {
+  margin-top: 6px;
+  padding: 1px 7px;
+  font-size: 9.5px;
+  font-weight: 600;
+  border-radius: 999px;
+}
+
+.mcard .mfoot { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.mcard .mact {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.mcard .mact.on { color: var(--primary); font-weight: 600; }
+.mcard .mact-ico { font-size: var(--fs-xs); line-height: 1; }
+
+/* ── 12.3 悬浮「＋」（demo .fab）──────────────────────────────────────
+   ★ 只出现在动态 / 记录本两页，固定右下。桌面上也留在右下角 ——
+     那里是空白，不会盖住内容。 */
+.fab {
+  position: fixed;
+  right: 16px;
+  bottom: calc(20px + var(--safe-b));
+  z-index: 40;
+  width: 54px;
+  height: 54px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--grad-deep);
+  color: var(--on-grad);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 14px 26px -12px var(--shadow-tint);
+  transition: transform var(--t-fast) var(--ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.fab:active { transform: scale(.94); }
+.fab:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.fab-plus { font-size: 26px; line-height: 1; font-weight: 400; margin-top: -2px; }
+.fab-badge {
+  position: absolute;
+  top: -3px; right: -3px;
+  min-width: 19px; height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--on-grad);
+  color: var(--primary-ink);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 19px;
+  text-align: center;
+  box-shadow: 0 2px 6px -2px var(--shadow-tint);
+}
+@media (min-width: 768px) {
+  .fab { right: 28px; bottom: 28px; width: 58px; height: 58px; }
+}
+
+/* ── 12.4 记录本：一张卡里的紧凑行（demo .li）────────────────────────
+   ★ 旧的 .rec 是 134px 高的卡片（还带 overflow:hidden），这里逐条覆盖回去；
+     用 .rec-list .li 提高一级优先级，免得和 §7 的老规则互相打架。 */
+.rec-list { padding: 2px 14px; }
+.rec-list .li.rec {
+  position: relative;
+  height: auto;
+  margin: 0;
+  padding: 12px 0;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  overflow: visible;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  box-shadow: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.rec-list .li.rec:last-child { border-bottom: 0; }
+.rec-list .li.rec:active { background: var(--surface-2); }
+.rec-list .li.rec:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+/* v6.8.0 需求 2：头像略缩，分类挪到头像正下方（原来挤在标题右侧的 pill） */
+.rec-list .li.rec .rec-who {
+  flex: none;
+  width: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.rec-list .li.rec .avatar { width: 28px; height: 28px; font-size: var(--fs-2xs); box-shadow: none; }
+.rec-list .li.rec .rec-who .pill {
+  max-width: 34px;
+  padding: 1px 3px;
+  font-size: 9px;
+  line-height: 1.25;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.rec-list .li-b { flex: 1; min-width: 0; }
+.rec-list .li-b b {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-s);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+.rec-list .li-b small {
+  display: block;
+  margin-top: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.rec-list .li .pin { color: var(--primary); font-size: var(--fs-2xs); }
+.rec-list .li .badge { font-size: 9.5px; padding: 1px 6px; }
+.rec-list .li-go { align-self: center; color: var(--line-strong); font-size: var(--fs-xl); line-height: 1; flex: none; }
+.rec-list .li.archived { opacity: .62; }
+
+/* 分类胶囊（demo .pill）—— 记录标题右侧那一枚 */
+.pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* 勾选进度条：3px 细线，比「已勾 2/3」这类文字更快被眼睛抓到 */
+.rec-prog {
+  display: block;
+  height: 3px;
+  margin-top: 7px;
+  border-radius: 2px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.rec-prog i { display: block; height: 100%; border-radius: 2px; background: var(--primary); }
+
+/* ── 12.5 锁屏提示条（demo .notice）────────────────────────────────── */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--r-s);
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+  font-size: var(--fs-2xs);
+  line-height: 1.55;
+}
+.notice .ico { width: 15px; height: 15px; flex: none; margin-top: 1px; }
+
+/* 解锁卡：旧版左对齐是为「一整段说明 + 宽输入框」准备的。
+   v6.8.0 去掉说明句、只留锁图标 + 密码框 + 解锁钮，回到居中卡。 */
+.lock-card { text-align: center; padding: 34px 22px; }
+.lock-card .lock-icon {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 18px;
+  color: var(--primary-ink);
+}
+.lock-card #lock-pass {
+  display: block;
+  width: 100%;
+  max-width: 260px;
+  text-align: center;
+  margin: 0 auto 12px;
+}
+.lock-card .btn-primary { display: block; width: auto; min-width: 150px; margin: 0 auto; }
+
+/* ── 12.6 详情页（动态 / 记录本共用）───────────────────────────────── */
+.detail-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+.detail-back {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 19px;
+  line-height: 1;
+  padding-bottom: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.detail-back:active { background: var(--surface-2); }
+.detail-bar-t {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-l);
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.detail-bar-r { flex: none; font-size: var(--fs-2xs); color: var(--muted); }
+
+/* 动态详情：正文给足行高，图片圆角与列表卡一致 */
+.post-detail { padding: 16px 15px; }
+.post-detail .post-content { margin-top: 12px; font-size: var(--fs-l); line-height: 1.7; }
+
+/* 记录详情：把只读正文装进一张卡（原来它在弹窗里靠的是弹窗的留白） */
+.rec-view-holder .rec-view {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  box-shadow: var(--shadow-s);
+  padding: 16px 15px;
+}
+.rec-view-holder .rec-view-meta { gap: 6px; }
+.rec-view-holder .rec-view-imgs img { border-radius: var(--r-media); }
+
+/* 详情页底部动作条：贴着滚动容器底部，滚到底时自然落位。
+   ★ 用 sticky 而不是 fixed：桌面端内容列是居中的，fixed 会飘到列外面去。 */
+.detail-acts {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 0 calc(10px + var(--safe-b));
+  background: linear-gradient(to bottom, transparent, var(--paper) 26%);
+}
+/* v6.0.3：这两枚按钮原来一小一大（btn-ghost btn-sm / btn-primary），而且 .spacer
+   只在 .modal-foot 里定义了 flex:1，在 .detail-acts 里不生效 —— 结果两枚一起挤在左边，
+   右边空着。现在统一尺寸（同高同最小宽）并靠右：次要的「置顶」靠左让位，主动作「编辑」贴右。 */
+.detail-acts { justify-content: flex-end; }
+.detail-acts > .btn-ghost,
+.detail-acts > .btn-primary {
+  min-height: 38px;
+  min-width: 96px;
+  padding: 0 20px;
+  border-radius: var(--r-s);
+  font-size: var(--fs-s);
+}
+
+/* 动态页外层：只做纵向排列，不产生额外盒子（间距由各段自己带） */
+.moments-body { display: flex; flex-direction: column; gap: 0; }
+
+/* 标签行在页面上（不再包在工具卡里）时的上下留白 */
+.moments-body .tag-row { margin: 0 0 10px; }
+.moments-body .search-hint { margin: 0 0 8px; }
+.moments-body .rec-search-row { margin: 0 0 10px; }
+
+/* 瀑布流卡片同时带 .post 类（保留既有测试与既有样式锚点）——
+   .post 的 14/16 内边距在这里归零，图片与正文的留白交给 .mbody 统一控制。 */
+/* v6.8.1：网格本身用 gap:10px 管间距；这里的 margin-bottom 是 columns 时代的残留，
+   会额外给每一行的卡片多垫 10px，于是上下间距 20px、左右只有 10px。归零后四边一致。 */
+.mcard.post { padding: 0; margin-bottom: 0; }
+.mcard .mname { font-size: var(--fs-2xs); }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §14 v6.0.1 · 首页日历（demo 的日历屏）
+   ---------------------------------------------------------------------
+   待办 / 动态 / 记账三张月历合成一张：渐变月卡（月 + 三格统计 + 圆点格 +
+   图例）在下，接「当天聚合」三段。样式全部复用 §11.1 的 .cal-hero 骨架 ——
+   格子的深绿半透明底、选中反白、今天描内框都在那里，这里只补它没有的三块：
+     ① 月卡头部：.ch-row（大号月份 + 翻月）/.ch-stat（三格统计）/.ch-legend（图例）
+     ② 当天聚合卡：.day-agg > .ag-sec（待办 / 动态 / 记账 三段）
+     ③ 三类标记点：.d-todo 圆 / .d-post 菱形 / .d-bill 圆角方
+   ★ 三种形状而不只是三种颜色 —— 色弱的人、以及暗色主题下都能分得清。
+   ★ 渐变块上的白字白线一律走 --on-grad / -82 / -52 / -16 / -20 这一族恒定令牌，
+     组件层不出现任何裸色值（令牌体检会拦）。
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── 14.1 月卡头部 ─────────────────────────────────────────────── */
+.hg-hero { padding: 14px 14px 10px; }
+.ch-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ch-jump {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--on-grad);
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-row h1 {
+  margin: 0;
+  font-size: var(--fs-2xl);
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  color: var(--on-grad);
+}
+.ch-row h1 small {
+  margin-left: 5px;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--on-grad-82);
+}
+.ch-jump:hover h1 { color: var(--on-grad); opacity: .88; }
+.ch-nav { display: flex; align-items: center; gap: 4px; flex: none; }
+.ch-nav .icon-btn,
+.ch-nav .btn-ghost {
+  background: var(--on-grad-16);
+  border-color: transparent;
+  color: var(--on-grad);
+  border-radius: var(--r-xs);
+}
+
+/* 三格月统计：待办 / 动态 / 支出 —— demo 的 .ch-stat */
+.ch-stat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  margin-top: 10px;
+  font-size: var(--fs-2xs);
+  color: var(--on-grad-82);
+}
+.ch-stat span { display: inline-flex; align-items: center; gap: 5px; }
+.ch-stat b {
+  font-size: var(--fs-s);
+  font-weight: 700;
+  letter-spacing: -.01em;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+.ch-lunar {
+  margin-top: 6px;
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  color: var(--on-grad-52);
+}
+
+/* 首页格子比待办日历矮一点：上面多了两行统计，往下压 4px 才不把首屏撑满 */
+.hg-hero .cal-cell.hcell { min-height: 48px; }
+
+/* ── 14.2 三类标记点 + 图例 ───────────────────────────────────── */
+/* .dots i 默认是「待办」的圆点（§11.1 已经铺了 --cdot-todo），这里补另外两种形状 */
+.cal-hero .dots i.d-post {
+  border-radius: 1.5px;
+  transform: rotate(45deg);
+  background: var(--cdot-post);
+}
+.cal-hero .dots i.d-bill {
+  border-radius: 1.5px;
+  background: var(--cdot-bill);
+}
+/* 选中格翻成白底时，三类点统一收成主色系（白底上再用浅绿会看不见） */
+.cal-hero .cal-cell.selected .dots i.d-post,
+.cal-hero .cal-cell.selected .dots i.d-bill { background: var(--primary); }
+
+.lg {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--cdot-todo);
+}
+.lg.d-post { border-radius: 1.5px; transform: rotate(45deg); background: var(--cdot-post); }
+.lg.d-bill { border-radius: 1.5px; background: var(--cdot-bill); }
+
+.ch-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding-top: 9px;
+  border-top: 1px solid var(--on-grad-16);
+  font-size: 10.5px;
+  color: var(--on-grad-82);
+}
+.ch-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.ch-legend em { margin-left: auto; font-style: normal; color: var(--on-grad-52); }
+
+/* ── 14.3 当天聚合卡 ─────────────────────────────────────────── */
+.day-agg { padding: 14px 14px 6px; }
+.da-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.da-date b {
+  display: block;
+  font-size: var(--fs-s);
+  font-weight: 700;
+  letter-spacing: -.01em;
+  color: var(--text);
+}
+.da-date small {
+  display: block;
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.ag-sec { padding: 9px 0 5px; }
+.ag-sec + .ag-sec { border-top: 1px solid var(--line-soft); }
+.ag-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin-bottom: 2px;
+}
+.ag-head h4 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: .06em;
+  color: var(--text-2);
+}
+.ag-head h4 .ico { width: 14px; height: 14px; color: var(--primary); }
+.ag-add {
+  margin-left: auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: var(--fs-l);
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.ag-add:hover { background: var(--primary-soft); color: var(--primary-ink); }
+.ag-sum { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.ag-link {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: var(--fs-2xs);
+  color: var(--primary-ink);
+  cursor: pointer;
+}
+.ag-empty { padding: 7px 0 9px; font-size: var(--fs-2xs); color: var(--muted); }
+.ag-foot {
+  padding: 10px 0 8px;
+  border-top: 1px solid var(--line-soft);
+  text-align: center;
+  font-size: var(--fs-2xs);
+  color: var(--muted);
+}
+
+/* 聚合里的待办沿用列表行（.todo），只是收窄留白 —— 一屏要塞三段，不能按列表的 12px 排 */
+.ag-sec .todo {
+  min-height: 0;
+  padding: 9px 0 10px;
+  gap: 10px;
+}
+.ag-sec .todo + .todo { border-top: 1px solid var(--line-soft); }
+.ag-sec .todo:hover { border-radius: 10px; }
+
+/* 动态 / 记账的紧凑行：demo 的 .li */
+.ag-sec .li.ag-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  padding: 8px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ag-sec .li.ag-row:last-child { border-bottom: 0; }
+.ag-sec .li.ag-row:active { background: var(--surface-2); }
+.ag-sec .li.ag-row:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.ag-sec .li.ag-row .avatar { width: 28px; height: 28px; font-size: var(--fs-xs); box-shadow: none; flex: none; }
+.ag-sec .li-b { flex: 1; min-width: 0; }
+.ag-sec .li-b b {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+.ag-sec .li-b small {
+  display: block;
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-sec .li-go { align-self: center; color: var(--line-strong); font-size: 16px; line-height: 1; flex: none; }
+.ag-ico {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+.ag-ico .ico { width: 15px; height: 15px; }
+
+/* 金额：支出暖色、收入主色 —— 与记账明细的 .br-amt 同一套语义 */
+.money {
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.money.out { color: var(--danger); }
+.money.in { color: var(--primary-ink); }
+/* ═══ §15 v6.0.2：顶部菜单条 / 悬浮 ＋ 层 / 本月明细抽屉 ══════════════
+   这一节只做四件事：把搜索固定到顶部最右、把 ＋ 挪出视图层、给 ＋ 配一次弹跳、
+   给记账的本月明细一个从底部升起的抽屉。 */
+
+/* ── 15.1 导航条最右侧那颗搜索 ─────────────────────────────────────
+   需求原文：移动端各页自己的搜索按钮全去掉，统一放到顶部导航条最右侧，搜当前页的内容。
+   导航条就是顶部那条胶囊（§8 把 #tabbar 从底部搬到顶部）—— 所以按钮是它的最后一个子项，
+   不另起一条 bar：再加一条 44px 的带子会让第一屏少掉一行内容。
+   ★ 选择器写 `.tabbar .ab-btn`（比 .tabbar button 更具体）：导航按钮有 min-width 44、
+     min-height 48、竖排 gap，通用规则套到这颗圆按钮上会把它撑成一颗方块。 */
+.tabbar .ab-btn {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  min-width: 0;
+  min-height: 0;
+  align-self: center;
+  padding: 0;
+  gap: 0;
+  flex-direction: row;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text-2);
+  transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease);
+}
+.tabbar .ab-btn .ico { width: 16px; height: 16px; }
+.tabbar .ab-btn.on,
+.tabbar .ab-btn:hover { background: var(--primary-soft); border-color: transparent; color: var(--primary-ink); }
+.tabbar .ab-btn:active { transform: scale(.94); }
+/* hidden 属性本来由 UA 样式生效，但上面的 display:inline-flex 会把它顶掉 */
+.ab-btn[hidden] { display: none; }
+
+/* 桌面（导航变成左侧竖栏）：搜索排在最下面，方形一点也无所谓，位置固定就好 */
+@media (min-width: 768px) {
+  .tabbar .ab-btn { flex: none; width: 38px; height: 38px; margin: 6px auto 2px; }
+  .tabbar .ab-btn .ico { width: 18px; height: 18px; }
+}
+
+/* ── 15.2 悬浮 ＋ 独立层 ──────────────────────────────────────────
+   ★ 为什么必须独立成层：页签切换时 .view 上要播横向位移动画，而 transform 会让
+     其中的 position:fixed 子元素改以它为参照 —— 右下角的圆会跟着滑走、动画结束再弹回。
+     挪出视图后位置恒定，跳动节奏只由 .hop 决定。
+   ★ z-index 45：压在导航条（40）与内容之上，任何页签都完整可见。 */
+.fab-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+.fab-layer .fab {
+  pointer-events: auto;
+  /* v6.0.2：移动端导航条在顶部，＋ 回到常规的 20px；桌面由下面的媒体查询改成 28px。 */
+  bottom: calc(20px + var(--safe-b));
+}
+/* 切换页签时跳一下：先弹起 11px，落回时略微压过终点 2px 再回位 —— 一点点回弹就够，
+   再大就成了「玩具」。0.46s 与 .view 的 0.3s 错开，圆是最后一个停下来的。 */
+@keyframes fabHop {
+  0% { transform: translateY(0); }
+  32% { transform: translateY(-11px); }
+  64% { transform: translateY(2px); }
+  100% { transform: translateY(0); }
+}
+.fab.hop { animation: fabHop .46s cubic-bezier(.3, .7, .35, 1); }
+
+/* ── 15.3 本月支出卡（记账首屏）───────────────────────────────────
+   一张深绿渐变卡：左上「本月支出 · 12 笔」+ 全家/我的切换，左下金额（点了开本月明细），
+   右侧本月花得最多的 5 个分类。只记支出，所以不再有收入 / 结余那两格。 */
+/* v6.3.1：全家 / 我的 挪到这一行的右端（原来在卡底单独一行）。
+   标题在左、口径切换在右，中间没有第二行，卡就不会顶出那块空白。 */
+.bill-stat .bs-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.bill-stat .bs-l {
+  font-size: var(--fs-2xs);
+  letter-spacing: .04em;
+  color: var(--on-grad-82);
+  white-space: nowrap;
+}
+.bill-stat .bs-l b {
+  margin-left: 2px;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+/* 全家 / 我的：两枚小胶囊，选中那枚用半透明白底 —— 在深绿卡上不要另起一种颜色 */
+.bill-stat .bs-seg {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--on-grad-16);
+}
+.bill-stat .bs-seg button {
+  border: 0;
+  background: transparent;
+  border-radius: 999px;
+  padding: 4px 9px;
+  font-size: var(--fs-2xs);
+  line-height: 1.3;
+  color: var(--on-grad-82);
+  transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.bill-stat .bs-seg button.on {
+  background: var(--on-grad-24);
+  color: var(--on-grad);
+  font-weight: 600;
+}
+/* v6.0.4：高度钉死 —— 金额块与排行都从顶部开始排，卡的形状不随数据变。
+   （原来 flex-end：排行只有 1 条时金额贴着卡底，跟满 5 条时完全不是一个样子。） */
+.bill-stat .bs-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 8px;
+}
+.bill-stat .bs-vbtn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  display: block;
+  min-width: 0;
+}
+.bill-stat .bs-vbtn .sc-v { margin-top: 0; }
+/* 金额底下那句「‹ 本月明细」，暗示可点 —— 比在金额旁加个「查看」按钮轻 */
+.bill-stat .bs-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  letter-spacing: .02em;
+  color: var(--on-grad-82);
+}
+/* › 这种字符在不同安卓字体里会缩成一个逗点，改成 CSS 画的小箭头 */
+.bill-stat .bs-more::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+/* v6.3.1：排行只按 4 行留白（原来按 5 行，绝大多数月份到不了 5 个分类，
+   那第 5 行就是一块纯白 —— 用户反馈「本月支出框空得太多」，这里收掉一行。 */
+.bill-stat .bs-rank {
+  flex: none;
+  width: 132px;
+  /* 4 行 × (10.5px × 1.35) + 3 个 5px 间隙 = 72px —— 不能写 em，
+     .bs-rank 没设字号，em 会按继承的 15px 算成 121px，白多留 30px。 */
+  min-height: 72px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 5px;
+}
+.bill-stat .bs-rk {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+.bill-stat .bs-rk-n {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--on-grad-82);
+}
+.bill-stat .bs-rk-v {
+  margin-left: auto;
+  flex: none;
+  font-weight: 600;
+  color: var(--on-grad);
+  font-variant-numeric: tabular-nums;
+}
+.bill-stat .bs-empty {
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--on-grad-82);
+}
+
+/* v6.0.5 / v6.3.1：整卡固定高度 —— 排版顺序是「本月支出 · N 笔 + 全家/我的」一行，
+   下面「金额 + top4」。高度算得出来：17×2 内边距 + 22 标题行 + 8 间距 + max(金额 51, 排行 72)
+   = 约 132。数据只有 2 笔时排行仍占 72px，卡不会缩 —— 切换全家/我的、换月份都不跳。 */
+.bill-stat {
+  display: flex;
+  flex-direction: column;
+  min-height: 132px;
+}
+/* v6.3.1：.bs-foot（卡底那一行切换钮）随切换钮上移一并下线。 */
+
+/* ── 15.4 本月明细抽屉 ────────────────────────────────────────────
+   点金额升起，盖住屏幕下 88%，里面就是原来的账单明细（分类筛选 + 编辑 / 删除）。
+   抽屉里不再有自己的放大镜：搜索统一走顶部菜单条（会直接打开这个抽屉并展开搜索框）。 */
+.bill-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.bs-mask {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  animation: bsFade .18s var(--ease);
+}
+.bs-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: 88dvh;
+  border-radius: 18px 18px 0 0;
+  background: var(--paper);
+  box-shadow: 0 -18px 40px -22px var(--shadow-tint);
+  animation: bsUp .28s cubic-bezier(.22, .61, .36, 1);
+  padding-bottom: calc(8px + var(--safe-b));
+}
+.bs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.bs-head b {
+  font-size: var(--fs-l);
+  font-weight: 700;
+  color: var(--text);
+}
+/* 导出与关闭同一排靠右：分类胶囊会换行，把按钮留在工具行里会掉到下一行最左边 */
+.bs-ops { display: flex; align-items: center; gap: 8px; flex: none; }
+.bs-head .bs-x {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-m);
+  line-height: 1;
+}
+.bs-body {
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px 2px;
+}
+@keyframes bsUp {
+  from { opacity: .55; transform: translateY(20%); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes bsFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ── 15.5 记录本的「归档」分类 ────────────────────────────────────
+   它是一枚固定分类：不可改名、不可长按删除，只用一点灰底与其它分类区分。 */
+.chip.chip-arch { gap: 4px; color: var(--text-2); }
+.chip.chip-arch .ico { width: 12px; height: 12px; }
+.chip.chip-arch.on { color: var(--primary-ink); }
+/* 桌面端底栏是左侧栏，＋ 不必给底栏让位，回到常规的 28px */
+@media (min-width: 768px) {
+  .fab-layer .fab { bottom: 28px; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   §16 v6.0.3 · 桌面端回到 v5.1.1 版式（动态单列长卡 / 记录本卡片列表）
+   ---------------------------------------------------------------------
+   v6.0.1 把两页都按手机稿压成了「一屏扫更多条」：动态是两列瀑布流、记录本是一张卡里
+   的紧凑行。手机上这是对的 —— 屏幕窄，一屏一条太浪费。但宽屏不缺这点高度，
+   压紧之后正文被截断（动态 3 行、记录本一行元信息），反而要多点一次才能看全。
+   所以 ≥768px 回到 v6.0.1 之前：一张卡从头读到尾，卡片之间单列纵向。
+   ★ 只动「列表长什么样」—— 数据、动作、卡片内芯全部与移动端同一份。
+   ═══════════════════════════════════════════════════════════════════════ */
+@media (min-width: 768px) {
+  /* 动态：瀑布流只在手机上用 */
+  .desk-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .desk-feed > .desk-post {
+    /* 宽屏卡片给一点内边距，正文与图片才不会贴到描边上 */
+    padding: 16px 18px;
+  }
+  /* 单图时再放开一点上限（手机 440px 是为了不被一张图吃掉整屏） */
+  .desk-feed .post-imgs.n1 img { max-height: 560px; }
+
+  /* 记录本：一记录一卡 */
+  .desk-rec {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .desk-rec > .rec { width: 100%; }
+  .rec-tools-desk { margin-bottom: 12px; }
+
+  /* 待办：筛选行的计数小字在左、放大镜贴右 */
+  .todo-filter-row > .btn-icon { margin-left: auto; }
+}
+
+/* v6.0.3：记账明细在 PC 端是**居中弹窗**，不是从底下升起的抽屉。
+   抽屉是手机手势（拇指在屏幕下半部），桌面用鼠标时它离视线太远，
+   而且宽屏下一条横贯整屏的抽屉读起来很累。
+   ★ 尺寸直接对齐「编辑待办」那个弹窗（.modal）—— max-width 540px / 92dvh / --r-l 圆角，
+     两个浮层在同一块屏幕上长得一样，用户不用重新判断「这是个什么层」。 */
+@media (min-width: 768px) {
+  .bill-sheet {
+    justify-content: center;
+    align-items: center;
+    padding: 24px;
+  }
+  .bs-panel {
+    width: 100%;
+    max-width: 540px;
+    max-height: 92dvh;
+    border-radius: var(--r-l);
+    box-shadow: var(--shadow-l);
+  }
+  /* 居中弹窗从下往上 12px 淡入就够了，原来是整屏高度推上来 */
+  .bs-panel { animation: bsPop .2s var(--ease); }
+  @keyframes bsPop {
+    from { opacity: 0; transform: translateY(12px) scale(.985); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+/* v6.0.3：PC 记账卡上的金额原来是 <span>（inline），宽屏下「本月明细 ›」不会换行，
+   直接被挤到金额右边并裁掉一截。改成块级 —— 金额一行、明细一行，与手机端同一版式。 */
+.bill-stat .bs-vbtn .sc-v { display: block; }
+.bill-stat .bs-vbtn { flex: 0 0 auto; }
+
+/* v6.0.3：PC 记录弹窗底部两枚按钮 —— 与移动端详情页同一口径（同高同最小宽）。
+   只认这两个动作，不动 .modal-foot 的通用样式（其它弹窗的按钮数量与语义各不相同）。 */
+#modal-layer .modal-foot > [data-act="rec-pin-toggle"],
+#modal-layer .modal-foot > [data-act="rec-edit"] {
+  min-height: 40px;
+  min-width: 92px;
+  padding: 0 18px;
+  border-radius: var(--r-s);
+  font-size: var(--fs-s);
+}
+
+/* ── v6.0.5 需求 2：放大镜去边框 ─────────────────────────────────
+   它挨着分类胶囊 / 标签行 —— 一颗 34px 带框的方块压在那一行里，比任何一个
+   分类胶囊都重，视线会先落到框上。去掉边框与底色只留图标本身；
+   悬停给一层极浅的底、展开时换成主色，证明它仍然可点。
+   ★ 只改 border-color 不改 border-width —— 盒子尺寸不变，行高不会因此跳。 */
+/* ★ 特异性这件事在这里必须算清：动态那颗还挂着
+   「.tag-filter.tf-with-search .btn-icon.on」—— 那不是 3 个类，是 **4 个**
+   （.tag-filter + .tf-with-search + .btn-icon + .on）= 0,4,0。
+   所以带 button 前缀的 0,3,1 依然输，得把 .tag-filter 也算进去到 0,4,1。
+   ——这张截图曾经骗过一次：桌面看着透明、手机端还留着一圈绿边。 */
+button.btn-icon[data-act="app-search"],
+button.btn-icon[data-act="app-search"]:hover,
+button.btn-icon[data-act="app-search"]:focus-visible,
+button.btn-icon[data-act="app-search"].on,
+.tag-filter button.btn-icon[data-act="app-search"],
+.tag-filter button.btn-icon[data-act="app-search"]:hover,
+.tag-filter button.btn-icon[data-act="app-search"].on {
+  border-color: transparent;
+  background: transparent;
+}
+button.btn-icon[data-act="app-search"] { color: var(--text-2); }
+button.btn-icon[data-act="app-search"]:hover,
+button.btn-icon[data-act="app-search"]:focus-visible {
+  background: var(--surface-3);
+  color: var(--text);
+}
+button.btn-icon[data-act="app-search"].on { color: var(--primary); }
+
+/* ═══════════════════════════════════════════════════════════════════
+   §19 v6.0.5 · 交互打磨（UI/UX Pro Max：Touch & Motion）
+   -------------------------------------------------------------------
+   三条原则，按影响从大到小：
+   ① 每个可点控件都要有「按下去」的即时反馈 —— 手指按在玻璃上，
+      视觉上没有任何变化时，人会怀疑是不是没点中，于是再点一次。
+   ② 只动 transform / opacity。动画 width / height / box-shadow 会触发布局，
+      在中低端安卓上直接掉帧。
+   ③ 系统开了「减少动态效果」时，§1 的全局规则已经把时长压到 0.001ms，
+      这里不需要再写一套。
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* 这些控件此前只有颜色变化（或者完全没有按下态）。
+   ★ 只给按钮 / 胶囊 / 图标钮加 scale，**不给列表项**：
+     .todo / .li.rec 上有左右滑动手势，缩放会和位移抢 transform。 */
+.btn-ghost, .btn-soft, .btn-danger, .icon-btn, .chip,
+.segmented button, .bs-seg button, .bs-vbtn, .tick, .cats-wrap .chip {
+  transition: transform .12s var(--ease), background-color var(--t-fast) var(--ease),
+              border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+              box-shadow var(--t-fast) var(--ease);
+}
+.btn-ghost:active, .btn-soft:active, .btn-danger:active, .icon-btn:active,
+.chip:active, .segmented button:active, .bs-seg button:active,
+.bs-vbtn:active, .tick:active {
+  transform: scale(.96);
+}
+/* 深绿卡上的两枚切换钮本来就小，缩 4% 会看不清，只缩 3%。 */
+.bill-stat .bs-seg button:active { transform: scale(.97); }
+
+/* 搜索行展开：从上方 6px 落下来 + 淡入。
+   搜索框是「原地长出来的一行」，不是弹层 —— 位移不能大，否则像抽屉。
+   收起不做退场动画：收起时列表要立刻回到未筛选状态，等 180ms 会显得迟钝。 */
+.todo-search-row, .rec-search-row {
+  animation: searchRowIn .18s var(--ease) both;
+}
+@keyframes searchRowIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* 页签图标：按下时微缩，给手指一个「按到了」的确认。 */
+.tabbar > button, .tabbar > button .ico { transition: transform .12s var(--ease); }
+.tabbar > button:active .ico { transform: scale(.92); }
+
+/* 空状态淡入：内容从「什么都没有」变成「有了」时，突兀的闪现会让人以为是刷新。 */
+.empty, .bs-empty, .bubble.sys { animation: softIn .2s var(--ease) both; }
+@keyframes softIn { from { opacity: 0; } to { opacity: 1; } }
+
+/* ═══════════════════════════════════════════════════════════════════
+   §20 v6.0.6 · 指针层与命中区（design-taste 口径）
+   -------------------------------------------------------------------
+   承 §19（按压反馈），这一节补上另外两件事：
+
+   ① **桌面指针层**：鼠标移到可点的东西上，它必须当场回答 ——
+      卡片浮起 2px、边框加深、一层极浅落影；按钮上浮 1px，按下回位。
+      ★ 只在 (hover:hover) and (pointer:fine) 下开：手机没有 hover，
+        而 .todo / .li.rec 的左右滑动手势要用 transform，不能被抢。
+      ★ **列表行不位移**（.todo / .bill-row / .li.rec 是「一行一条」，
+        浮起会让 1px 分隔线错位抖一下），只提亮；位移留给整张卡片。
+
+   ② **命中区**：图标按钮视觉仍是 34px（视觉节奏不变），
+      但点得到的是 44px —— 拇指按在边缘也算点中，不用瞄准。
+      用 ::after 撑开一圈透明区域，不改任何盒模型与布局。
+      ★ 只给「周围有余量」的图标钮扩：顶栏 / 弹窗头 / 抽屉头 / 日历翻页。
+        挤在胶囊行里的搜索钮不扩，否则会压到相邻胶囊的点击。
+
+   ★ 一律只动 transform / 颜色 / 阴影，不动 width / height / margin。
+   ★ 减少动效：§1 的全局规则已把时长压到 0.001ms，这里不用再写一套。
+   ═══════════════════════════════════════════════════════════════════ */
+
+/* ── 20.1 桌面：卡片浮起 ──────────────────────────────────────────── */
+@media (hover: hover) and (pointer: fine) {
+  /* PC 动态卡此前完全没有 hover 反馈（它整张都可点，点进去是详情）。
+     mcard 已有自己的 hover 底色，这里只补位移，不覆盖它们的边框色。 */
+  .card.post.desk-post,
+  .mcard {
+    transition: transform 150ms var(--ease),
+                border-color 150ms var(--ease),
+                box-shadow 150ms var(--ease);
+  }
+  .card.post.desk-post:hover {
+    transform: translateY(-2px);
+    border-color: var(--line-strong);
+    box-shadow: 0 10px 24px -16px var(--shadow-tint);
+  }
+  .mcard:hover { transform: translateY(-2px); }
+
+  /* 列表行：只提亮，不位移（1px 分隔线不能跟着跳） */
+  .bill-row:hover { background: var(--surface-2); }
+
+  /* 按钮：上浮 1px，按下回位。§19 的 scale 按压感保留，所以 active 要连写。 */
+  .btn-primary, .btn-ghost, .btn-soft, .btn-danger, .btn-block {
+    transition: transform 150ms var(--ease),
+                background-color var(--t-fast) var(--ease),
+                border-color var(--t-fast) var(--ease),
+                color var(--t-fast) var(--ease),
+                box-shadow var(--t-fast) var(--ease);
+  }
+  .btn-primary:hover, .btn-ghost:hover, .btn-soft:hover, .btn-danger:hover {
+    transform: translateY(-1px);
+  }
+  .btn-primary:active, .btn-ghost:active, .btn-soft:active, .btn-danger:active {
+    transform: translateY(0) scale(.985);
+  }
+}
+
+/* ── 20.2 命中区：34 的脸，44 的手 ────────────────────────────────── */
+.topbar .icon-btn,
+.modal-head .icon-btn,
+.bs-head .icon-btn,
+.cal-nav .icon-btn,
+.ag-add { position: relative; }
+
+.topbar .icon-btn::after,
+.modal-head .icon-btn::after,
+.bs-head .icon-btn::after,
+.cal-nav .icon-btn::after,
+.ag-add::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(100%, 44px);
+  height: max(100%, 44px);
+  transform: translate(-50%, -50%);
+  border-radius: inherit;
+}
+/* 首页聚合卡右上那颗「＋」只有 26px，44 会盖住卡片标题，收到 40。 */
+.ag-add::after { width: max(100%, 40px); height: max(100%, 40px); }
+
+/* ── 20.3 小字下限：11 → 12，9.5 → 10.5 ─────────────────────────────
+   11px 以下的汉字在手机上基本靠猜。这两组是列表里**真正要读**的信息 ——
+   待办的时间 / 参与人 / 提醒，月历的周号与农历 —— 抬一档就能认出来。
+   ★ 只改 font-size，line-height 与盒模型一律不动：行高不变，列表高度不变，
+     「一屏 5 条」的高度预算不受影响。
+   ★ 记账卡的小字**不动**：那块是固定高度（.bill-stat 178 / .bs-rank 91，
+     v6.0.5 定下的），抬字号会把卡片顶高，破坏这份契约。 */
+.t-meta,
+.t-note,
+.t-meta .badge { font-size: var(--fs-xs); }
+/* 字大了一档，字段间距就要收一档，否则「日期 + 时间 + 参与人 + 提醒」在 390 上会折行。 */
+.t-meta { font-size: var(--fs-xs); line-height: 17px; gap: 0 5px; }
+.t-meta .mi { margin-right: 0; }
+
+.cal-grid .cal-wk,
+.cal-week .cal-wk-h,
+.cal-cell .d-sub { font-size: 10.5px; }
+
+/* ── 20.4 只剩一个页签时，整条分段控件不出现 ─────────────────────
+   关闭注册之后 #auth-tabs 里只剩「登录」一个按钮。它撑满整行后长得
+   **就是一个白色按钮** —— 来人会去点它，点了什么也不发生。
+   剩下不到两项时，这条控件没有「选择」可做，整个收掉。 */
+#auth-tabs:has(> button.hidden:last-child) { display: none; }
+
+/* ── 21. Impeccable 精修（v6.0.7）────────────────────────────────────
+   这一节只处理「同一套系统里没对齐」的局部缺陷，不动色板、不动布局骨架。
+   */
+
+/* ① 桌面顶栏只有「同步胶囊 + 刷新钮」，两者必须和内容卡的右沿落在同一条竖线上。
+   老规则是死的内边距 32px，而 .main 是 max-width 居中 —— 1440 宽下顶栏比卡片
+   多出去 55px，右上角那条状态看着像飘在页面外面。
+   宽度两个断点分别是 960 / 1080，这里跟着 .main 的居中公式走。 */
+@media (min-width: 768px) {
+  .topbar { padding-right: max(32px, calc((100% - 960px) / 2 + 32px)); }
+}
+@media (min-width: 1024px) {
+  .topbar { padding-right: max(32px, calc((100% - 1080px) / 2 + 32px)); }
+}
+
+/* ② 记账输入行：输入框是 44px 胶囊，发送钮却是 34px 的 9px 圆角矩形 ——
+   同一行里两种形状语言。把发送钮拉进胶囊，高度保持 34 不动
+   （输入行高度牵动 .bill-quick 的 sticky 偏移，不值得为一颗钮去改它）。 */
+.bill-input-row [data-act="bill-send"] {
+  /* 行高本来就由 44px 的输入框决定（flex 居中），把钮拉到同高不会撑高这一行，
+     也不会动 .bill-quick 的 sticky 偏移 —— 只是别再让一颗矮钮卡在长胶囊旁边。 */
+  height: var(--h-md);
+  min-height: var(--h-md);
+  padding: 0 18px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-xs);
+}
+
+/* ③ 数字要等宽。切月时「待办 4 / 动态 2 / 支出 ¥119.30」整行会随字宽左右跳，
+   记账卡里那颗 29px 的月度支出更明显 —— 1 和 0 宽度不同，翻数字时卡片像在呼吸。 */
+.cal-cell .d-num,
+.ch-stat b,
+.sc-v { font-variant-numeric: tabular-nums; }
+
+/* ④ 页脚不能出现两份。.rail-foot（侧栏底部）在 ≥1024 显示，.app-foot（「我的」页底部）
+   却没有任何断点规则 —— 桌面「我的」页把同一份版权信息又居中印了一遍。
+   设计意图写在 §2 的注释里（桌面走侧栏、手机走页面），这里把另一半补上。 */
+@media (min-width: 1024px) {
+  .app-foot { display: none; }
+}
+
+/* 窄屏把发送钮的内边距收一档：44px 的高度对齐之后它变宽了，
+   390 宽下会把输入框的提示文字挤到截断。 */
+@media (max-width: 420px) {
+  .bill-input-row [data-act="bill-send"] { padding: 0 14px; }
+}

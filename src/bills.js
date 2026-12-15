@@ -988,14 +988,23 @@ function setQuickPhrases(me, rawList) {
 /* ── 统计 ─────────────────────────────────────────────────── */
 
 function sumFor(where, params) {
+  /* v6.0.2：多带一个 count —— 记账首屏的本月支出卡要写「本月支出 · 12 笔」，
+     笔数就在同一条 SQL 里数出来，不必为「笔数」单开一次查询。
+     ★ 只数支出：本应用只记支出，收入即使残留在库里也不该掺进这个数字。 */
   const row = db.get(
     `SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount_cents ELSE 0 END),0) AS income,` +
-    ` COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) AS expense` +
+    ` COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents ELSE 0 END),0) AS expense,` +
+    ` COUNT(CASE WHEN kind='expense' THEN 1 END) AS cnt` +
     ` FROM bills WHERE ${where}`, params,
   );
   const income = Number(row && row.income) || 0;
   const expense = Number(row && row.expense) || 0;
-  return { incomeCents: income, expenseCents: expense, netCents: income - expense };
+  return {
+    incomeCents: income,
+    expenseCents: expense,
+    netCents: income - expense,
+    count: Number(row && row.cnt) || 0,
+  };
 }
 
 /**
@@ -1004,6 +1013,29 @@ function sumFor(where, params) {
  * @param {{dateKey?:string, month?:string, from?:string, to?:string}} [opts]
  *   from/to 都合法且 from ≤ to 时，额外返回 range 口径（供「按日期范围筛选」展示）。
  */
+/** 当月支出按分类的小计（排行）。
+ *  @param {[string,string]} rg  当月半开区间 [起, 止)
+ *  @param {number|null} userId  传人就只数这个人的账，传 null 是全家
+ *  v6.0.2：原来这段 SQL 内联在 stats() 里只给全家用；首屏卡片要能切「我的」，
+  抽成一个函数，两条口径共用同一段 SQL，不会哪天只改了一边。 */
+function catRank(rg, userId) {
+  const where = "kind='expense' AND spent_on >= ? AND spent_on < ?" + (userId == null ? '' : ' AND user_id = ?');
+  const params = userId == null ? [rg[0], rg[1]] : [rg[0], rg[1], userId];
+  return db.all(
+    `SELECT category, SUM(amount_cents) AS cents FROM bills WHERE ${where}` +
+    ' GROUP BY category ORDER BY cents DESC LIMIT 12',
+    params,
+  ).map((r) => ({ category: r.category, amountCents: Number(r.cents) || 0 }));
+}
+
+/** 上一个月键：'2026-01' → '2025-12'（跨年也只是一次减法，不拼字符串） */
+function prevMonthKey(month) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(month || ''));
+  if (!m) return '';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 2, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
 function stats(me, opts) {
   const o = opts || {};
   const day = DATE_RE.test(String(o.dateKey || '')) ? o.dateKey : todayKey(config.tzOffsetMinutes);
@@ -1022,11 +1054,26 @@ function stats(me, opts) {
       month: sumFor('spent_on >= ? AND spent_on < ?', [rg[0], rg[1]]),
     },
     // 支出按分类的小计（当月），给统计卡片画排行用
-    monthByCategory: db.all(
-      "SELECT category, SUM(amount_cents) AS cents FROM bills WHERE kind='expense' AND spent_on >= ? AND spent_on < ?" +
-      ' GROUP BY category ORDER BY cents DESC LIMIT 12',
-      [rg[0], rg[1]],
-    ).map((r) => ({ category: r.category, amountCents: Number(r.cents) || 0 })),
+    monthByCategory: catRank(rg, null),
+    /* v6.0.2：本人当月分类排行 —— 首屏卡片切到「我的」时，右侧那五条要换成自己的账。
+       ★ 与 monthByCategory 同口径（只算支出、同一个月范围），只多一个 user_id 条件。 */
+    personalCategory: catRank(rg, me.id),
+    /* v6.6.0 需求 3：「总支出和 top 支出计算较上月数据」——
+       上月那一套口径必须与本月**完全同源**（同一条 sumFor、同一个 catRank），
+       否则「较上月 +12%」会和「上月分类加起来不等于上月总额」这种账对不上。
+       一次算好下发，前端只做除法，不自己再累加一遍明细。 */
+    prevMonth: (() => {
+      const pm = prevMonthKey(month);
+      const prg = monthRange(pm);
+      if (!prg) return null;
+      return {
+        month: pm,
+        personal: sumFor('user_id = ? AND spent_on >= ? AND spent_on < ?', [me.id, prg[0], prg[1]]),
+        family: sumFor('spent_on >= ? AND spent_on < ?', [prg[0], prg[1]]),
+        monthByCategory: catRank(prg, null),
+        personalCategory: catRank(prg, me.id),
+      };
+    })(),
   };
   // v4.0.0：日期范围筛选（from/to 都合法才启用）
   if (DATE_RE.test(String(o.from || '')) && DATE_RE.test(String(o.to || '')) && o.from <= o.to) {

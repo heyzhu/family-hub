@@ -413,15 +413,17 @@ const shapeTodo = (r, me, ctx) => {
      ★ 与 reminders.repeatEnded() 同一实现 —— 列表显示、日历落点、发信调度
        必须都认这一个判断，否则会出现「列表说已结束、后台还在发」。 */
   out.repeatEnded = !!ruleName && reminders.repeatEnded(r, ctx ? ctx.todayKey : '');
-  /* v4.28.15：这条重复系列是否**按结束条件**收口了（= 设置了「按时间 / 按次数」且已经满足）。
-     ★ 与 repeatEnded 的区别只在「有没有结束条件」：
-       · repeatEnded   —— 只要不再发（含手动「结束重复」）就是 true；
-       · repeatClosed  —— 只有「设了结束条件、并且系统已经按条件把该推的都推完了」才是 true。
-     前端据此把这一类从「周期提醒」卡里移出去、放进「已完成」列表 ——
-     用户的原话是「结束条件满足了就该算完成，而不是永远挂在重复列表里」。
-     ★ 手动结束（repeat_end_mode='never' + repeat_ended_at）**不算** closed：
-       它没有结束条件可满足，留在周期提醒卡里带 ✅ 徽标，用户还能回进去改条件或恢复。 */
-  out.repeatClosed = out.repeatEnded && out.repeatEndMode !== 'never';
+  /* v6.6.0 需求 8：这条重复系列是否**已经完结**。
+     ★ 收口口径只有一个 —— repeatEnded（不再发就是不再发）：
+       · 按结束条件（按时间 / 按次数）满足 → ended；
+       · 手动「结束重复」→ ended；
+       · **永不结束**的系列只有上面第二件事才会让它 ended，系统绝不自己收口。
+     前端据此把它从「周期提醒」卡里移出去、放进「已完成」列表。
+     ★ v4.28.15 曾把「手动结束」排除在 closed 之外（留在周期提醒里带 ✅）——
+       v6.6.0 用户明确要求「点结束重复进已完成列表」，所以这一条改回统一口径：
+       结束就是结束，已完成的列表才是「这批事办完了」该在的地方。
+       恢复入口挪到编辑页的「恢复重复」按钮（见 todos.resumeRepeat）。 */
+  out.repeatClosed = out.repeatEnded;
   /* v4.28.7：过期判定 —— 只针对一次性事项。
      截止点 = (end_date || todo_date) + (end_time || start_time || 默认提醒时间)。
      用服务端算而不是前端算：时区口径必须跟发信一致，否则「已过期」和「还会提醒」会打架。 */
@@ -988,6 +990,25 @@ const todos = {
       "UPDATE todos SET repeat_ended_at = ?, urge_status = 'idle',"
       + " reminded_at = '', remind_key = '', updated_at = ? WHERE id = ?",
       [now, now, id],
+    );
+    return shapeTodo(db.get('SELECT * FROM todos WHERE id = ?', [id]), me, remindCtx());
+  },
+
+  /**
+   * v6.6.0 需求 8：把一条已结束的重复系列**恢复**成进行中。
+   * 只清终点与提醒键：规则、结束条件、已发次数一律保留 ——「恢复」是让时间重新走，
+   * 不是把当初的设置抹掉。清 remind_key 是必须的，否则「这个落点已经提醒过」
+   * 会让它恢复之后一声不响。
+   */
+  resumeRepeat(me, id) {
+    const row = db.get(`SELECT * FROM todos WHERE id = ? AND ${VISIBLE}`, [id, ...visArgs(me)]);
+    if (!row) throw fail('事项不存在或无权访问', 404);
+    if (row.user_id !== me.id) throw fail('只有创建者可以恢复这条重复提醒', 403);
+    if (!String(row.repeat_rule || '') && !pickRepeat(row.repeat)) throw fail('这条待办不是重复事项');
+    const now = nowIso();
+    db.run(
+      "UPDATE todos SET repeat_ended_at = '', remind_key = '', reminded_at = '', updated_at = ? WHERE id = ?",
+      [now, id],
     );
     return shapeTodo(db.get('SELECT * FROM todos WHERE id = ?', [id]), me, remindCtx());
   },
@@ -1653,6 +1674,23 @@ const contribs = {
       [postId, me.id, me.display_name, content, JSON.stringify(images), JSON.stringify(videos),
         JSON.stringify(videoCovers), nowIso()],
     );
+    /* v6.6.0 需求 1：「一起写」里加的标签并入主贴的标签（用户原话）。
+       ★ 规则与发帖完全一致（最多 10 个 / 每个 16 字），去重、保序，
+         已有 10 个时新标签直接丢 —— 宁可少一个，也不要把主贴的标签挤掉。
+       ★ 主贴标签是**并集**：共创删掉时不会回滚（那会连带删掉作者自己的标签，
+         也解释不清「谁删的」）。删掉的标签去发帖编辑页里改，那里才是唯一真相。 */
+    const tagIn = Array.isArray(b.tags) ? b.tags : [];
+    if (tagIn.length) {
+      const cur = parseJsonArray((db.get('SELECT tags FROM posts WHERE id = ?', [postId]) || {}).tags);
+      const merged = cur.slice(0, 10);
+      for (const raw of tagIn) {
+        const t = String(raw == null ? '' : raw).trim().slice(0, 16);
+        if (t && !merged.includes(t) && merged.length < 10) merged.push(t);
+      }
+      if (merged.length !== cur.length) {
+        db.run('UPDATE posts SET tags = ? WHERE id = ?', [JSON.stringify(merged), postId]);
+      }
+    }
     // 共创也是「这条动态被更新了」→ 同步 updated_at：
     // 首页排序与红点提示都依赖它，不更新的话家人根本注意不到有人补充了内容。
     db.run('UPDATE posts SET updated_at = ? WHERE id = ?', [nowIso(), postId]);
@@ -1683,6 +1721,19 @@ const contribs = {
     // v4.6.0：编辑时同样同步封面 —— 换了视频，旧封面必须跟着失效（pickVideoCovers 会过滤掉）
     const coverBase = { ...parseJsonObject(row.video_covers), ...(b.videoCovers && typeof b.videoCovers === 'object' ? b.videoCovers : {}) };
     const videoCovers = pickVideoCovers(coverBase, videos);
+    /* v6.6.0：编辑补充内容时同样并标签（并集 + 去重，重复提交不会把主贴标签撑大） */
+    const tagIn = Array.isArray(b.tags) ? b.tags : [];
+    if (tagIn.length) {
+      const cur = parseJsonArray((db.get('SELECT tags FROM posts WHERE id = ?', [post.id]) || {}).tags);
+      const merged = cur.slice(0, 10);
+      for (const raw of tagIn) {
+        const t = String(raw == null ? '' : raw).trim().slice(0, 16);
+        if (t && !merged.includes(t) && merged.length < 10) merged.push(t);
+      }
+      if (merged.length !== cur.length) {
+        db.run('UPDATE posts SET tags = ? WHERE id = ?', [JSON.stringify(merged), post.id]);
+      }
+    }
     db.run(
       'UPDATE post_contribs SET content = ?, images = ?, videos = ?, video_covers = ?, updated_at = ? WHERE id = ?',
       [content, JSON.stringify(images), JSON.stringify(videos), JSON.stringify(videoCovers), nowIso(), id],
@@ -1921,9 +1972,13 @@ const records = {
   },
 
   /**
-   * 删除一个分类（v1.6.0）。分类只是 records.category 上的取值，所以：
-   *   1) 把该类下「我能改的」记录（家庭可见的 + 自己的）改成「通用」—— 记录本身不删；
-   *   2) 把分类名记进隐藏名单，之后不再出现在分类条里。
+   * 删除一个分类（v1.6.0；v6.6.0 改落点）。
+   * 分类只是 records.category 上的取值，所以「删分类」= 把分类名记进隐藏名单，
+   * 再把该类下「我能改的」记录（家庭可见的 + 自己的）移进**归档**。
+   * ★ v6.6.0 用户口径：「删除分类，该分类下的内容移到归档」——
+   *   旧版一律改成「通用」，等于把一批记录混进默认分类里，反而更难找；
+   *   归档是「收起来但还在」的那个地方，与本应用既有的归档语义一致。
+   * ★ 记录本身绝不删除，category 原值也保留（归档列表里仍能看出它原本属于哪一类）。
    * 「通用」是兜底分类，不允许删除。
    */
   removeCategory(me, name, recordsKey) {
@@ -1932,7 +1987,7 @@ const records = {
     if (!cat) throw fail('分类名不能为空');
     if (cat === '通用') throw fail('「通用」是默认分类，不能删除');
     const res = db.run(
-      `UPDATE records SET category = '通用', updated_at = ? WHERE category = ? AND ${VISIBLE}`,
+      `UPDATE records SET archived = 1, updated_at = ? WHERE category = ? AND ${VISIBLE}`,
       [nowIso(), cat, ...visArgs(me)],
     );
     const hidden = loadHiddenCategories();
@@ -2038,9 +2093,13 @@ async function writeB64ToFile(b64, dest) {
   }
 }
 
-/** 文件名由服务端生成，绝不使用客户端传来的名字（防目录穿越 / 覆盖） */
+/** 文件名由服务端生成，绝不使用客户端传来的名字（防目录穿越 / 覆盖）
+ *  ★ v6.3.1：附件放开成任意格式后，没有后缀名的文件也要存得下 ——
+ *    ext 为空时不能再拼一个尾点（"xxx." 有些系统会自动截掉、有些当成隐藏文件，
+ *    下载回来名字就变了）。 */
 function newStoredName(ext) {
-  return `${Date.now().toString(36)}-${require('node:crypto').randomBytes(8).toString('hex')}.${ext}`;
+  const id = `${Date.now().toString(36)}-${require('node:crypto').randomBytes(8).toString('hex')}`;
+  return ext ? `${id}.${ext}` : id;
 }
 
 async function uploadImage(me, b) {
@@ -2067,15 +2126,15 @@ async function uploadImage(me, b) {
    与图片分开：附件（PDF / Office / 压缩包）通常更大，且一律以「下载」方式提供，
    不在页面里内联渲染，所以没有 SVG 那类 XSS 顾虑。 */
 
-/** 允许的附件扩展名（常用办公文档 / 压缩包 / 图片 / 音视频 / 纯文本） */
-const FILE_EXTS = new Set([
-  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'ods', 'odp',
-  'txt', 'md', 'csv', 'tsv', 'json', 'xml', 'log', 'yaml', 'yml', 'ics', 'vcf',
-  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz',
-  'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'tif', 'tiff', 'ico',
-  'mp3', 'm4a', 'wav', 'amr', 'aac', 'ogg', 'flac',
-  'mp4', 'mov', 'm4v', 'webm', 'avi', 'mkv', '3gp',
-  'epub', 'db', 'sqlite', 'apk',
+/** 可执行 / 可安装格式：装上去就能运行的东西（改名叫 .txt 也拦，配合下面的文件头嗅探）
+ *  ★ v6.3.1 口径（用户明确要求）：除了各系统的可执行文件，附件什么都收，
+ *    包括**没有后缀名**的文件。所以这里从「扩展名白名单」翻成「可执行黑名单」，
+ *    其余格式一律放行；安全边界只剩两道：本黑名单 + 文件头嗅探。 */
+const EXEC_EXTS = new Set([
+  'exe', 'dll', 'com', 'scr', 'pif', 'cpl', 'msi', 'msp', 'msix', 'appx',
+  'bat', 'cmd', 'ps1', 'psm1', 'vbs', 'vbe', 'wsf', 'wsh', 'hta', 'lnk', 'reg',
+  'jar', 'sh', 'bash', 'zsh', 'command', 'run', 'bin', 'elf', 'so', 'dylib',
+  'app', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'aab', 'ipa', 'crx', 'xpi',
 ]);
 
 /** 危险文件头：可执行文件无论改叫什么名字都不许进（PE / ELF / Mach-O / shell 脚本） */
@@ -2098,11 +2157,14 @@ async function uploadFile(me, b) {
   /* W-2：附件上限更大（默认 20MB 级），走分块解码，不再整份 Buffer 铺在内存里 */
   const { b64, size, head } = parseDataUrl(b.dataUrl);
   const original = String(b.name || '').trim().slice(0, 200) || '附件';
+  /* v6.3.1：不再查扩展名白名单 —— ext 为空（无后缀）也是合法附件。
+     只拦「可执行 / 安装包」：先看文件头（改名也躲不过），再看扩展名（.apk 这类
+     ZIP 头的安装包只能靠扩展名拦）。 */
   const ext = extOfName(original);
-  if (!ext || !FILE_EXTS.has(ext)) {
-    throw fail(`不支持的文件类型${ext ? `（.${ext}）` : ''}。支持 PDF / Word / Excel / PPT / 压缩包 / 图片 / 音视频 / 文本等常用格式。`);
-  }
   if (looksExecutable(head)) throw fail('这个文件是可执行程序，出于安全考虑不允许上传。');
+  if (ext && EXEC_EXTS.has(ext)) {
+    throw fail(`可执行文件 / 安装包（.${ext}）不允许上传。`);
+  }
   const limit = config.fileMaxMb * 1024 * 1024;
   if (size > limit) throw tooBig('附件', size, config.fileMaxMb);
 
@@ -4069,6 +4131,10 @@ async function handle({ method, pathname, query, body, me, token, recordsKey, ip
     // v4.20.0（审查 W-9）：结束重复（变回一次性并标记完成）
     if (is('POST') && second && third === 'end-repeat') {
       return { status: 200, json: { todo: todos.endRepeat(me, idOf(second)) } };
+    }
+    /* v6.6.0 需求 8：把已结束的重复系列恢复成进行中（编辑页的「恢复重复」） */
+    if (is('POST') && second && third === 'resume-repeat') {
+      return { status: 200, json: { todo: todos.resumeRepeat(me, idOf(second)) } };
     }
     /* v4.21.0 需求 2：勾选 / 取消「重复事项的某一天」（默认今天） */
     if (is('POST') && second && third === 'complete') {

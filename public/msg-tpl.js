@@ -64,7 +64,6 @@
           <div class="status-ops">
             <button type="button" class="btn-soft btn-sm" data-act="msg-tpl-save"
                     data-key="${esc(t.key)}">保存这条模板</button>
-            <span class="status-hint">整行的变量都为空时，这一行不会出现在消息里</span>
           </div>
         </div>`;
     }
