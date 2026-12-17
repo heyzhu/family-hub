@@ -42,6 +42,17 @@
     return API_BASE && s.charAt(0) === '/' ? API_BASE + s : s;
   };
 
+  /* v5.2.1：Mediabunny 默认用 blob: URL 创建 worker，会被本站 CSP 的
+     `script-src 'self'` / `worker-src` 拒绝 —— 表现为「转码静默失败、视频原样上传」。
+     官方文档给出的解法是自托管 worker 文件并设这个全局符号；我们的 worker 与页面同源，
+     CSP 放行。必须在任何转码调用之前设置好。 */
+  try {
+    if (typeof globalThis !== 'undefined' && typeof Symbol === 'function' && typeof Symbol.for === 'function'
+        && window.Mediabunny) {
+      globalThis[Symbol.for('mediabunny:workerUrl')] = assetUrl('/vendor/mediabunny/mediabunny.worker.js');
+    }
+  } catch { /* 环境不支持则跳过，转码会走降级分支，不影响上传 */ }
+
   /* 站点名称：v1.8.0 起由管理员在「家庭设置」里自定义，值来自服务端（/api/config 与
      /api/settings 都会下发）。这里保留一份出厂默认值，用于「恢复默认」以及
      连上老服务端 / 接口失败时兜底 —— 名称再怎么样也不能变成空白标题。 */
@@ -93,6 +104,12 @@
     // 手机浏览器的地址栏颜色跟着主题走，否则「奶油色页面 + 白地址栏」会割裂
     const meta = document.querySelector('#theme-color');
     if (meta) meta.setAttribute('content', THEME_META[t].paper);
+    // v5.2.3：安卓壳的状态栏也跟随当前主题背景色（普通浏览器里没有 FhNative，直接跳过）
+    try {
+      if (window.FhNative && typeof window.FhNative.setStatusBarColor === 'function') {
+        window.FhNative.setStatusBarColor(THEME_META[t].paper);
+      }
+    } catch { /* 非安卓壳忽略 */ }
     if (cache !== false) {
       try { localStorage.setItem(THEME_KEY, t); } catch { /* 隐私模式忽略 */ }
     }
@@ -442,7 +459,20 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           return;
         }
         if (scope) idemKeys.delete(scope);            // 服务端明确回了错：键作废
-        const err = new Error((data && data.error) || `上传失败（${xhr.status}）`);
+        /* v5.2.2：网关（飞牛统一网关 / Nginx）返回的 413 是 HTML，不是 JSON。
+           旧代码只能显示「上传失败（413）」，用户完全不知道该做什么；
+           这里把纯文本剥出来，并为 413 补上可执行的说明。 */
+        const text = String(xhr.responseText || '');
+        const plain = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+        let msg = (data && data.error) || '';
+        if (!msg && xhr.status === 413) {
+          msg = '请求体被服务器或网关拒绝（HTTP 413）：视频体积超过了网关允许的上传大小。请压缩视频后再试，或让管理员调大网关的 client_max_body_size';
+        } else if (!msg && plain) {
+          msg = `服务器返回：${plain}`;
+        } else if (!msg) {
+          msg = `上传失败（HTTP ${xhr.status}）`;
+        }
+        const err = new Error(msg);
         err.status = xhr.status;
         err.data = data;
         reject(err);
@@ -665,6 +695,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     billSending: false,
     // v4.3.1 需求 4：识别截图进行中（挡住重复提交：连点会各发一次请求 = 双倍耗时与费用）
     billOcrBusy: false,
+    // v5.2.3：存量视频封面后台一次性回填是否正在跑（防止重复进入触发两次）
+    videoCoverTaskRunning: false,
     // v4.3.1 需求 6：记账设置里的「识别参数」是否展开（默认收拢，交互同「周期提醒」）
     billAiParamsOpen: false,
     billOcrDraft: null,             // OCR 确认 / 编辑账单的弹窗草稿（null = 没在编辑）
@@ -1195,6 +1227,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        不写死；链接一律新窗口 + rel="noopener"，避免 window.opener 反向控制。 */
   const REPO_URL = 'https://github.com/heyzhu/family-hub';
   const FEEDBACK_URL = 'https://ucnesevkt97r.feishu.cn/share/base/form/shrcnjPD0oOBFud80o3p4yqSdyh';
+  /* v5.2.3：Android 客户端下载入口。文件名按「app 名称 + 客户端版本号」预填，
+     指向仓库 Releases 的最新版本下载路径；把 familyhub-client-1.0.2.apk 传进
+     Releases 后链接即生效，后续换客户端版本只改这里一处。 */
+  const ANDROID_APP_VERSION = '1.0.2';
+  const ANDROID_APP_URL = `${REPO_URL}/releases/latest/download/familyhub-client-${ANDROID_APP_VERSION}.apk`;
 
   function brandFootHtml() {
     const ver = (state.config && state.config.version) || '?';
@@ -1205,6 +1242,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       + `<a href="${REPO_URL}" target="_blank" rel="noopener">GitHub 仓库</a>`
       + '<span class="bf-dot" aria-hidden="true">·</span>'
       + `<a href="${FEEDBACK_URL}" target="_blank" rel="noopener">意见反馈</a>`
+      + '<span class="bf-dot" aria-hidden="true">·</span>'
+      + `<a href="${ANDROID_APP_URL}" target="_blank" rel="noopener">APP 下载</a>`
       + '</div>';
   }
 
@@ -6999,29 +7038,192 @@ return `
     /^video\//.test(String(file.type || '')) ||
     /\.(mp4|m4v|mov|webm)$/i.test(String(file.name || ''));
 
-  async function uploadVideo(file, onProgress) {
-    const dataUrl = await readAsDataUrl(file);
-    const size = dataUrlBytes(dataUrl);
-    if (size > maxVideoMb() * 1024 * 1024) {
-      throw new Error(`「${file.name}」有 ${fmtBytes(size)}，超过视频上限 ${maxVideoMb()}MB`);
+  /* ══════════════════════════════════════════════════════════════════
+     v5.2.1：浏览器端视频预处理（转 H.264 + fastStart + 抽帧）
+     ──────────────────────────────────────────────────────────────────
+     目标：服务器单核、零解码；两个要求 = ① 缩略图正确 ② 起播快且流畅。
+     做法：上传前在浏览器里做两件事——
+       1) 编码不是 avc(H.264) 的（典型是 iPhone 录的 HEVC）用 Mediabunny
+          Conversion 转成 avc + aac，并用 `fastStart: 'in-memory'` 把 moov 索引前置；
+          已是 avc 的也走一次 copy 路径的 fastStart 重封装（不解码、不重编码、零画质损失）。
+       2) 封面从**转码后的 avc 文件**抽帧（avc 在所有目标浏览器都能稳定解出画面），
+          彻底绕开「iOS Safari 对 HEVC / 离屏 video 解码不稳定 → 一排黑框」的根因。
+     ★ 能力检测：Mediabunny 未加载、WebCodecs 缺失、isConfigSupported 不支持时一律
+       降级返回原文件（保留 v5.2.0 的抽帧路径），绝不让上传失败。
+     ★ 只返回 dataURL：不改服务端协议、不新增接口字段，服务端仍是纯字节搬运。
+     ══════════════════════════════════════════════════════════════════ */
+  const MB = () => (typeof window !== 'undefined' && window.Mediabunny) ? window.Mediabunny : null;
+
+  /**
+   * v5.2.1：浏览器端转码。成功返回 { blob, name, codec, converted }，不可用/失败返回 null。
+   * 调用方只把「送去服务端的文件」换成 blob，path / cover 约定与服务端协议一字不变。
+   */
+  async function transcodeVideo(file) {
+    const lib = MB();
+    if (!lib || typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined') return null;
+    try {
+      const input = new lib.Input({ source: new lib.BlobSource(file), formats: lib.ALL_FORMATS });
+      const track = await input.getPrimaryVideoTrack();
+      if (!track) return null;
+      const codec = String(track.codec || '');
+      const w = await track.getDisplayWidth();
+      const h = await track.getDisplayHeight();
+      /* 能力探测：目标 avc 配置在当前设备上能否编码。不支持就不硬转，原样上传。 */
+      const probe = await VideoEncoder.isConfigSupported({
+        codec: 'avc1.42001f', width: w || 1280, height: h || 720, bitrate: 4000000, framerate: 30,
+      });
+      if (!probe || !probe.supported) return null;
+      const needTranscode = codec !== 'avc';
+      const output = new lib.Output({
+        format: new lib.Mp4OutputFormat({ fastStart: 'in-memory' }),
+        target: new lib.BufferTarget(),
+      });
+      const options = { input, output, video: needTranscode ? { codec: 'avc', forceTranscode: true } : {} };
+      if (needTranscode) options.audio = { codec: 'aac' };
+      const conv = await lib.Conversion.init(options);
+      if (!conv || !conv.isValid) return null;
+      await conv.execute();
+      const buf = output.target.buffer;
+      if (!buf || !buf.byteLength) return null;
+      const blob = new Blob([buf], { type: 'video/mp4' });
+      const base = String(file.name || 'video').replace(/\.[^.]+$/, '');
+      return { blob, name: base + '.mp4', codec, converted: needTranscode };
+    } catch (err) {
+      return null;   // 任何一步失败都降级，绝不影响上传
     }
-    /* v4.6.0 需求 4：封面跟视频**一起**提交，服务端把它落成 `<视频同名>.cover.jpg`。
-       这样封面和视频是同生共死的，不依赖任何「路径 → 封面」的 JSON 映射 ——
-       共创里的视频、旧帖里的视频，前端都能按路径约定推出封面地址（见 videoPosterOf）。
-       抽帧失败（老浏览器 / 特殊编码）也不影响视频本身，只是没有封面。 */
-    const coverDataUrl = await captureVideoCover(file);
-    const out = await xhrUpload('/api/upload-video', {
-      name: file.name, dataUrl, cover: coverDataUrl || '',
-    }, onProgress, uploadScope('video', file));
-    /* 服务端没接住侧车封面（例如视频端点是旧版）时，退回「单独上传一张图」的老路子，
-       至少还能写进 posts.video_covers 映射里，别让封面就这么丢了。 */
+  }
+
+  /* ── v5.2.2：网关 413 的分片降级通道 ──────────────────────
+     原通道一次发整段 base64 JSON；被网关以 413 拒绝后，改发 4MB 一片的原始字节。
+     服务端只拼字节，不解码不转码，因此单核 NAS 也不会多耗 CPU。 */
+  const VIDEO_CHUNK_MB = 4;
+  function xhrUploadRaw(path, blob, headers, onProgress) {
+    const btn = claimClickBtn();
+    if (btn) markBusy(btn, true);
+    const req = new Promise((resolve, reject) => {
+      let xhr = null;
+      try { xhr = new XMLHttpRequest(); } catch { reject(new Error('当前浏览器不支持分片上传')); return; }
+      xhr.open('POST', API_BASE + path, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      const rk = recordsKey();
+      if (rk) xhr.setRequestHeader('x-records-key', rk);
+      Object.keys(headers || {}).forEach((k) => xhr.setRequestHeader(k, headers[k]));
+      xhr.upload.onprogress = (ev) => {
+        if (onProgress && ev.lengthComputable && ev.total) onProgress(ev.loaded / ev.total);
+      };
+      xhr.onload = () => {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText || 'null'); } catch { data = null; }
+        if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
+        const plain = String(xhr.responseText || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
+        const err = new Error((data && data.error) || (plain ? `服务器返回：${plain}` : `分片上传失败（HTTP ${xhr.status}）`));
+        err.status = xhr.status;
+        reject(err);
+      };
+      xhr.onerror = () => reject(new Error('网络中断，分片上传失败'));
+      xhr.ontimeout = () => reject(new Error('分片上传超时'));
+      xhr.onabort = () => reject(new Error('分片上传已取消'));
+      xhr.send(blob);
+    });
+    if (btn) { req.then(() => markBusy(btn, false), () => markBusy(btn, false, true)); }
+    return req;
+  }
+
+  async function uploadVideoChunked(blob, name, coverDataUrl, onProgress) {
+    const size = Number(blob.size) || 0;
+    const chunkBytes = VIDEO_CHUNK_MB * 1024 * 1024;
+    const count = Math.max(1, Math.ceil(size / chunkBytes));
+    if (count > 500) throw new Error(`「${name}」分片数过多，请先压缩视频再上传`);
+    const sess = await api('/api/upload-video-session', {
+      method: 'POST', body: { name, size, chunkCount: count },
+    });
+    const uploadId = sess && sess.uploadId;
+    if (!uploadId) throw new Error('分片上传初始化失败，服务端没有返回上传编号');
+    try {
+      for (let i = 0; i < count; i++) {
+        const part = blob.slice(i * chunkBytes, Math.min(size, (i + 1) * chunkBytes));
+        await xhrUploadRaw('/api/upload-video-chunk', part, {
+          'x-upload-id': uploadId,
+          'x-chunk-index': String(i),
+          'x-file-name': encodeURIComponent(name),
+        }, (v) => { if (onProgress) onProgress((i + v) / count); });
+        if (onProgress) onProgress((i + 1) / count);
+      }
+      return await api('/api/upload-video-finish', {
+        method: 'POST', body: { uploadId, name, cover: coverDataUrl || '' },
+      });
+    } catch (err) {
+      try { await api('/api/upload-video-abort', { method: 'POST', body: { uploadId } }); } catch { /* 清理失败不影响报错 */ }
+      throw err;
+    }
+  }
+
+  /* 同一台设备上撞过一次 413 之后，后续视频直接走分片 —— 不必每次都白传一遍再失败。
+     这个标记只存在浏览器本地，换设备 / 清站点数据会自然失效。 */
+  const VIDEO_FORCE_CHUNK_KEY = 'fh-video-force-chunk';
+  function forceVideoChunked() {
+    try { return localStorage.getItem(VIDEO_FORCE_CHUNK_KEY) === '1'; } catch { return false; }
+  }
+  function markVideoForceChunked() {
+    try { localStorage.setItem(VIDEO_FORCE_CHUNK_KEY, '1'); } catch { /* 隐私模式下忽略 */ }
+  }
+
+  /** 原协议优先；收到 413（应用层或网关）时自动改走分片，其余错误原样抛出。 */
+  async function sendVideoRequest(blob, name, originalFile, coverDataUrl, onProgress) {
+    const size = Number(blob.size) || (blob instanceof Blob ? blob.size : 0);
+    const label = name || (originalFile && originalFile.name) || '视频';
+    if (size > maxVideoMb() * 1024 * 1024) {
+      throw new Error(`「${label}」有 ${fmtBytes(size)}，超过视频上限 ${maxVideoMb()}MB`);
+    }
+    if (forceVideoChunked()) {
+      return await uploadVideoChunked(blob, name, coverDataUrl || '', onProgress);
+    }
+    const dataUrl = await readAsDataUrl(blob);
+    const bytes = dataUrlBytes(dataUrl);
+    if (bytes > maxVideoMb() * 1024 * 1024) {
+      throw new Error(`「${label}」有 ${fmtBytes(bytes)}，超过视频上限 ${maxVideoMb()}MB`);
+    }
+    try {
+      return await xhrUpload('/api/upload-video', {
+        name, dataUrl, cover: coverDataUrl || '',
+      }, onProgress, uploadScope('video', originalFile));
+    } catch (err) {
+      if (Number(err && err.status) !== 413) throw err;
+      markVideoForceChunked();
+      return await uploadVideoChunked(blob, name, coverDataUrl || '', onProgress);
+    }
+  }
+
+  /** v5.2.1：把一份「已转码好的 blob」按原协议上传并抽帧；正常上传与存量转换共用 */
+  async function uploadVideoPrepared(prepared, originalFile, onProgress) {
+    /* v4.6.0 需求 4：封面跟视频一起提交，服务端落成 `<视频同名>.cover.jpg`。
+       v5.2.1：抽帧对象是转码后的 avc 文件 —— avc 在所有目标浏览器都能解出画面，
+       彻底绕开 iOS Safari 对 HEVC / 离屏 video 解码不稳定导致的黑框。 */
+    const coverDataUrl = await captureVideoCover(prepared.blob);
+    const out = await sendVideoRequest(prepared.blob, prepared.name, originalFile, coverDataUrl, onProgress);
     let cover = out && out.cover ? String(out.cover) : '';
     if (!cover && coverDataUrl) cover = await uploadVideoCover(coverDataUrl);
-    /* v4.12.0 需求（动态模块）：缩略图要「上传完成即显示」。
-       封面此刻已经是一份 dataURL 在手（抽帧结果），直接挂进本地封面表 —— 之后任何一次
-       posterOf() 都会先命中它：0 次网络请求、不用等服务端那份图下载完。
-       ★ 只在内存里，绝不写进 dataset.videoCovers（那是要提交给服务端入库的，
-         塞一段 base64 进去会把库撑爆）。刷新页面后自然回落到服务端那份。 */
+    if (coverDataUrl) localCovers.set(String(out.path), coverDataUrl);
+    return { path: out.path, cover };
+  }
+
+  async function uploadVideo(file, onProgress) {
+    /* v5.2.1：先浏览器端预处理（转码 + fastStart），再按原协议上传。
+       降级：转码不可用、或转码后反而超过上限 → 一律用原文件，绝不让「原本能传的」变失败。 */
+    const prepared = await transcodeVideo(file);
+    if (prepared) {
+      try {
+        const url = await readAsDataUrl(prepared.blob);
+        if (dataUrlBytes(url) <= maxVideoMb() * 1024 * 1024) {
+          return await uploadVideoPrepared(prepared, file, onProgress);
+        }
+      } catch { /* 转码结果不可用，下面走原文件 */ }
+    }
+    /* 原路径（v5.2.0 行为不变）：原文件直传、原样抽帧；v5.2.2 起 413 自动分片。 */
+    const coverDataUrl = await captureVideoCover(file);
+    const out = await sendVideoRequest(file, file.name, file, coverDataUrl, onProgress);
+    let cover = out && out.cover ? String(out.cover) : '';
+    if (!cover && coverDataUrl) cover = await uploadVideoCover(coverDataUrl);
     if (coverDataUrl) localCovers.set(String(out.path), coverDataUrl);
     return { path: out.path, cover };
   }
@@ -7185,6 +7387,87 @@ return `
       const out = await xhrUpload('/api/upload', { name: 'video-cover.jpg', dataUrl });
       return out && out.path ? String(out.path) : '';
     } catch { return ''; }
+  }
+
+  /* ═══ v5.2.3：存量视频封面后台一次性回填 ══════════════════════════════
+     原「数据备份 → 扫描存量视频」入口已下线，改为管理员进入应用后在后台静默跑
+     一次的任务：对还没有封面映射的存量视频，在浏览器里抽一帧、把封面图上传，
+     再通过 /api/videos/covers 把「视频路径 → 封面路径」补回各自的动态 / 共创。
+     ★ 服务端只存映射，不读视频、不解码（单核 NAS 零算力开销）；
+     ★ 只补空缺、不覆盖已有封面；逐条失败不挡其它视频；
+     ★ 跑完一次后写 localStorage 标记，避免每次打开都重扫全库。 */
+  const VIDEO_COVER_TASK_KEY = 'fh_video_cover_backfill_v1';
+
+  async function runVideoCoverBackfill() {
+    if (state.videoCoverTaskRunning) return;
+    if (!state.me || !state.me.is_admin) return;
+    try {
+      if (localStorage.getItem(VIDEO_COVER_TASK_KEY) === '1') return;
+    } catch { /* 存不了就每次多查一次 inventory，不影响功能 */ }
+    // jsdom 测试环境没有真实解码能力：别在测试里空转等待抽帧超时
+    try {
+      if (/jsdom/i.test((window.navigator && window.navigator.userAgent) || '')) return;
+    } catch { /* 忽略 */ }
+    state.videoCoverTaskRunning = true;
+    try {
+      const out = await api('/api/videos/inventory');
+      const list = (out && Array.isArray(out.videos)) ? out.videos : [];
+      const missing = list.filter((it) => it && it.path && !it.cover);
+      if (!missing.length) {
+        try { localStorage.setItem(VIDEO_COVER_TASK_KEY, '1'); } catch { /* 忽略 */ }
+        return;
+      }
+      // 同一路径可能同时挂在多条动态 / 共创里：抽一次帧，多条记录共用同一张封面
+      const byPath = new Map();
+      for (const it of missing) {
+        if (!byPath.has(it.path)) byPath.set(it.path, []);
+        byPath.get(it.path).push(it);
+      }
+      const updates = [];
+      for (const [path, entries] of byPath) {
+        try {
+          const res = await fetch(assetUrl(path), { credentials: 'same-origin' });
+          if (!res.ok) continue;
+          const blob = await res.blob();
+          const name = String(path).split('/').pop() || 'video.mp4';
+          const file = new File([blob], name, { type: blob.type || 'video/mp4' });
+          const dataUrl = await captureVideoCover(file);
+          if (!dataUrl) continue;
+          const cover = await uploadVideoCover(dataUrl);
+          if (!cover) continue;
+          for (const it of entries) {
+            updates.push({ table: it.table, id: it.id, path, cover });
+          }
+          localCovers.set(path, dataUrl);
+        } catch { /* 单条失败继续下一条 */ }
+      }
+      // 接口单次最多 500 条，分批发
+      let changed = 0;
+      for (let i = 0; i < updates.length; i += 500) {
+        const saved = await api('/api/videos/covers', {
+          method: 'POST',
+          body: { updates: updates.slice(i, i + 500) },
+        });
+        changed += Number((saved && saved.updated) || 0);
+      }
+      // 一次性任务：本轮跑完就落标记（个别视频解不了也不反复重试）
+      try { localStorage.setItem(VIDEO_COVER_TASK_KEY, '1'); } catch { /* 忽略 */ }
+      if (changed > 0) {
+        try { await refreshPosts(); render(); } catch { /* 首屏刷新失败不影响别处 */ }
+      }
+    } catch { /* 后台任务静默失败，下次进入再试 */ } finally {
+      state.videoCoverTaskRunning = false;
+    }
+  }
+
+  function scheduleVideoCoverBackfill() {
+    if (!state.me || !state.me.is_admin) return;
+    if (state.videoCoverTaskRunning) return;
+    try {
+      if (localStorage.getItem(VIDEO_COVER_TASK_KEY) === '1') return;
+    } catch { /* 忽略 */ }
+    // 等首屏数据与渲染先完成，别在打开应用的第一时间抢带宽
+    setTimeout(() => { runVideoCoverBackfill(); }, 2000);
   }
 
   /* v2.0.0 需求 2：给视频列表补上缩略图。
@@ -8620,11 +8903,14 @@ return `
     }
     /* v4.13.0（问题 3）：视频附件也在**上传之前**于本地抽一帧当封面，
        和附件一起提交（服务端落成一张图片，随附件对象一起存进 records.attachments）。
-       为什么服务端不做：零依赖、没有编码器；浏览器里 canvas 抽帧是唯一
-       不需要 ffmpeg 的做法，且不用把整个视频再传一遍。 */
+       v5.2.1：抽帧前先浏览器端转成 avc（若可行），让 iOS / 安卓 WebView 也能解出画面；
+       附件本身仍原样上传（附件只是下载件，不需要改容器），封面只借转码结果的 avc 流。 */
     let cover = '';
     if (looksLikeVideo(file)) {
-      try { cover = await captureVideoCover(file); } catch { cover = ''; }
+      try {
+        const prepared = await transcodeVideo(file);
+        cover = await captureVideoCover(prepared ? prepared.blob : file);
+      } catch { cover = ''; }
     }
     const body = { name: file.name, dataUrl };
     if (cover) body.cover = cover;
@@ -9143,6 +9429,8 @@ return `
     if (restorePostDraft()) state.draftNotice = 'post';
     render();
     startPolling();
+    // v5.2.3：管理员进入后，后台静默回填一次存量视频封面（一次性，失败不影响主流程）
+    scheduleVideoCoverBackfill();
   }
 
   async function refreshSettings() {

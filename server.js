@@ -451,21 +451,55 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let failed = false;
     const BODY_LIMIT = bodyHeadroomMb() * 1024 * 1024;
     req.on('data', (chunk) => {
+      if (failed) return;
       size += chunk.length;
       if (size > BODY_LIMIT) {
-        // 明确告诉用户「多大算太大」，而不是笼统的「请求体过大」
+        /* v5.2.2：原来这里 reject 之后立刻 req.destroy()，连接被掐断，
+           客户端根本收不到那条写好的 413 说明，只能显示「上传失败（413）」。
+           现在继续排空剩余字节（req.resume()），保证 JSON 错误能被完整读到。 */
+        failed = true;
         reject(Object.assign(
-          new Error(`上传内容过大（超过约 ${bodyHeadroomMb()}MB），请压缩后再试`),
-          { status: 413 },
+          new Error(`上传内容过大（约 ${(size / 1048576).toFixed(1)}MB，服务端允许约 ${bodyHeadroomMb()}MB）。请压缩文件，或请管理员调高视频 / 附件上传上限。`),
+          { status: 413, code: 'BODY_TOO_LARGE' },
         ));
-        req.destroy();
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => { if (!failed) resolve(Buffer.concat(chunks)); });
+    req.on('error', reject);
+  });
+}
+
+/* ── v5.2.2：视频分片上传的原始字节通道 ─────────────────────
+   分片走二进制而不是 base64 JSON，请求体不再膨胀 1/3；每片默认 4MB，
+   飞牛网关 / Nginx 的 client_max_body_size 也不再能拦住正常视频。 */
+const VIDEO_CHUNK_BODY_LIMIT_MB = 8;
+function readRawBody(req, limitMb) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    const limit = limitMb * 1024 * 1024;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > limit) {
+        failed = true;
+        reject(Object.assign(
+          new Error(`分片请求过大（约 ${(size / 1048576).toFixed(1)}MB），每片最多 ${limitMb}MB，请重新上传`),
+          { status: 413, code: 'CHUNK_TOO_LARGE' },
+        ));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!failed) resolve(Buffer.concat(chunks)); });
     req.on('error', reject);
   });
 }
@@ -701,7 +735,16 @@ async function handleRequest(req, res) {
   }
 
   let body = null;
-  if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
+  /* v5.2.2：分片接口收的是原始字节，不能按 JSON 解析。
+     这一支必须在通用 JSON 分支之前，否则二进制分片会被当成坏 JSON 直接 400。 */
+  if (method === 'POST' && pathname === '/api/upload-video-chunk') {
+    try {
+      body = { raw: await readRawBody(req, VIDEO_CHUNK_BODY_LIMIT_MB) };
+    } catch (err) {
+      sendJson(res, err.status || 400, { error: err.message || '分片读取失败' });
+      return;
+    }
+  } else if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
     try {
       const raw = await readBody(req);
       if (raw.length) {
@@ -720,6 +763,7 @@ async function handleRequest(req, res) {
   let result;
   const callApi = () => api.handle({
     method, pathname, query: searchParams, body, me, token,
+    headers: req.headers,
     recordsKey: String(req.headers['x-records-key'] || '').slice(0, 64),
     ip: clientIp(req),
   });

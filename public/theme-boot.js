@@ -40,4 +40,10 @@
 
   var meta = document.getElementById('theme-color');
   if (meta) meta.setAttribute('content', BAR[picked]);
+  /* v5.2.3：安卓壳首屏状态栏就先跟着本地缓存的主题底色走，避免先闪一下默认色 */
+  try {
+    if (window.FhNative && typeof window.FhNative.setStatusBarColor === 'function') {
+      window.FhNative.setStatusBarColor(BAR[picked]);
+    }
+  } catch (e) { /* 非安卓壳忽略 */ }
 })();

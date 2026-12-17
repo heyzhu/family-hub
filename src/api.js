@@ -16,6 +16,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('node:crypto');   // v5.2.2：分片上传会话编号
 const { once } = require('node:events');   // v4.21.0（W-2）：分块写盘时等 drain
 const config = require('./config');
 const { db, exportAll, importAll, getRepeatRule } = require('./db');
@@ -2208,6 +2209,21 @@ function sniffVideoType(buf) {
   return '';
 }
 
+/** v5.2.2：视频封面落盘，原通道与分片通道共用一套校验 */
+async function saveVideoCover(name, cover) {
+  if (!cover) return '';
+  try {
+    const cbuf = decodeDataUrl(cover).buf;
+    const ctype = sniffImageType(cbuf);
+    if (!ctype || ctype === 'svg' || ctype === 'heic') return '';
+    if (cbuf.length > config.imageMaxMb * 1024 * 1024) return '';
+    const base = name.slice(0, name.lastIndexOf('.'));
+    const coverName = `${base}.cover.jpg`;
+    await fs.promises.writeFile(path.join(config.uploadDir, coverName), cbuf);
+    return `/api/media/${coverName}`;
+  } catch { return ''; }
+}
+
 async function uploadVideo(me, b) {
   /* W-2：视频是最大的一档（默认 50MB），分块解码后立刻落盘，
      峰值内存里不再有「整份文件的第二份副本」。嗅探只用前 512 字节。 */
@@ -2229,21 +2245,113 @@ async function uploadVideo(me, b) {
        有了约定，共创里的视频、日历里的视频、以及没有写进 posts.video_covers 的老数据，
        全都能拿到封面 —— 这正是「移动端仍然是一排黑框」的最后一块拼图。
      ★ 封面失败绝不影响视频：视频已经落盘，这里只是「有没有多一张图」的区别。 */
-  if (b.cover) {
-    try {
-      const cbuf = decodeDataUrl(b.cover).buf;
-      const ctype = sniffImageType(cbuf);
-      const okType = ctype && ctype !== 'svg' && ctype !== 'heic';
-      const smallEnough = cbuf.length <= config.imageMaxMb * 1024 * 1024;
-      if (okType && smallEnough) {
-        const base = name.slice(0, name.lastIndexOf('.'));
-        const coverName = `${base}.cover.jpg`;
-        await fs.promises.writeFile(path.join(config.uploadDir, coverName), cbuf);
-        out.cover = `/api/media/${coverName}`;
-      }
-    } catch { /* 封面序列化失败就算了，别让整段视频上传失败 */ }
-  }
+  const cover = await saveVideoCover(name, b.cover);
+  if (cover) out.cover = cover;
   return out;
+}
+
+/* ── v5.2.2：视频分片上传 ───────────────────────────────────
+   ★ 为什么需要它：视频以 base64 塞进 JSON，50MB 文件会变成约 67MB 请求体。
+     应用层虽然按 1.4 倍留了余量，但飞牛统一网关 / 自建 Nginx 的
+     client_max_body_size 往往只有十几 MB，浏览器收到的就是裸 413。
+     分片通道每片只发 4MB 原始字节，网关层不再拦；服务端只做「拼字节 +
+     魔数嗅探 + 落盘」，不解码、不转码，单核 NAS 也没有额外压力。 */
+const VIDEO_CHUNK_TMP = path.join(config.uploadDir, '.video-chunks');
+const VIDEO_CHUNK_MAX_MB = 8;
+const VIDEO_CHUNK_TTL_MS = 30 * 60 * 1000;
+const videoChunkSessions = new Map();
+
+function pruneVideoChunkSessions() {
+  const now = Date.now();
+  for (const [id, s] of videoChunkSessions) {
+    if (now - s.created <= VIDEO_CHUNK_TTL_MS) continue;
+    videoChunkSessions.delete(id);
+    fs.promises.rm(s.dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function getVideoChunkSession(me, id) {
+  pruneVideoChunkSessions();
+  const key = String(id || '');
+  const s = videoChunkSessions.get(key);
+  if (!s || s.userId !== Number(me && me.id)) {
+    throw fail('上传会话不存在、已过期或属于其他成员，请重新选择视频');
+  }
+  return s;
+}
+
+async function videoChunkInit(me, b) {
+  const size = Number(b && b.size);
+  const count = Number(b && b.chunkCount);
+  if (!Number.isFinite(size) || size <= 0) throw fail('视频大小无效，请重新选择文件');
+  if (size > config.videoMaxMb * 1024 * 1024) throw tooBig('这段视频', size, config.videoMaxMb);
+  if (!Number.isInteger(count) || count < 1 || count > 500) throw fail('视频分片数量不合法，请重新选择文件');
+  const id = `${me.id}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+  const dir = path.join(VIDEO_CHUNK_TMP, id);
+  await fs.promises.mkdir(dir, { recursive: true });
+  videoChunkSessions.set(id, {
+    id, dir, userId: me.id, size, chunkCount: count, received: new Set(), created: Date.now(),
+  });
+  return { uploadId: id, chunkMb: VIDEO_CHUNK_MAX_MB };
+}
+
+async function videoChunkPut(me, id, index, raw) {
+  const s = getVideoChunkSession(me, id);
+  const i = Number(index);
+  if (!Number.isInteger(i) || i < 0 || i >= s.chunkCount) throw fail('分片序号不合法，请重新上传');
+  if (!Buffer.isBuffer(raw) || !raw.length) throw fail('分片内容为空，请重新上传');
+  if (raw.length > VIDEO_CHUNK_MAX_MB * 1024 * 1024) {
+    throw fail(`分片过大（约 ${(raw.length / 1048576).toFixed(1)}MB，每片最多 ${VIDEO_CHUNK_MAX_MB}MB），请重新上传`);
+  }
+  await fs.promises.writeFile(path.join(s.dir, `${i}.part`), raw);
+  s.received.add(i);
+  return { ok: true, received: s.received.size, total: s.chunkCount };
+}
+
+async function videoChunkFinish(me, b) {
+  const s = getVideoChunkSession(me, b && b.uploadId);
+  const missing = [];
+  for (let i = 0; i < s.chunkCount; i++) if (!s.received.has(i)) missing.push(i);
+  if (missing.length) throw fail(`还有 ${missing.length} 个分片没有收到，请检查网络后重新上传`);
+
+  let total = 0;
+  for (let i = 0; i < s.chunkCount; i++) {
+    total += (await fs.promises.stat(path.join(s.dir, `${i}.part`))).size;
+  }
+  if (!total) throw fail('视频内容为空，请重新选择文件');
+  if (total > config.videoMaxMb * 1024 * 1024) throw tooBig('这段视频', total, config.videoMaxMb);
+
+  const merged = path.join(s.dir, 'merged.bin');
+  const out = await fs.promises.open(merged, 'w');
+  try {
+    for (let i = 0; i < s.chunkCount; i++) {
+      await out.writeFile(await fs.promises.readFile(path.join(s.dir, `${i}.part`)));
+    }
+  } finally {
+    await out.close();
+  }
+  const head = Buffer.alloc(512);
+  const fh = await fs.promises.open(merged, 'r');
+  try { await fh.read(head, 0, 512, 0); } finally { await fh.close(); }
+  const kind = sniffVideoType(head);
+  if (!kind) {
+    await fs.promises.rm(s.dir, { recursive: true, force: true });
+    videoChunkSessions.delete(s.id);
+    throw fail('这个文件不是浏览器能播放的视频。请改用 MP4 / MOV / WebM 格式（手机上一般是相册导出的 MP4）。');
+  }
+  const name = newStoredName(kind);
+  await fs.promises.rename(merged, path.join(config.uploadDir, name));
+  const cover = await saveVideoCover(name, b.cover);
+  await fs.promises.rm(s.dir, { recursive: true, force: true });
+  videoChunkSessions.delete(s.id);
+  return { path: `/api/media/${name}`, size: total, ...(cover ? { cover } : {}) };
+}
+
+async function videoChunkAbort(me, id) {
+  const s = getVideoChunkSession(me, id);
+  await fs.promises.rm(s.dir, { recursive: true, force: true });
+  videoChunkSessions.delete(s.id);
+  return { ok: true };
 }
 
 /** 解析上传目录里的文件（媒体与附件共用一套校验） */
@@ -2264,6 +2372,113 @@ function safeDownloadName(name, fallbackExt) {
 
 /* ── 备份 / 恢复 ────────────────────────────────────────── */
 
+
+/* ── 存量视频格式维护（v5.2.1）───────────────────────────────
+   浏览器端把 HEVC 转成 H.264 后会生成一个新文件（新 path）。服务端这里只做两件
+   纯数据的事：① 列出全部视频路径供前端扫描；② 把某条动态/共创里的旧路径换成新路径。
+   ★ 服务端不解码、不转码，单核 NAS 零算力开销；转换计算全在用户设备。 */
+const videoMaint = {
+  /** 全部视频路径（去重）+ 每处的表名与行 id，供前端逐条扫描 codec */
+  inventory() {
+    const out = [];
+    const scan = (table, rows) => {
+      for (const r of rows) {
+        let vids = [];
+        try { vids = JSON.parse(r.videos || "[]"); } catch { continue; }
+        if (!Array.isArray(vids) || !vids.length) continue;
+        let covers = {};
+        try { covers = JSON.parse(r.video_covers || "{}"); } catch { covers = {}; }
+        for (const v of vids) {
+          const path = String(v || "");
+          if (!path) continue;
+          out.push({ path, cover: covers[path] ? String(covers[path]) : "", table, id: r.id });
+        }
+      }
+    };
+    scan("posts", db.all("SELECT id, videos, video_covers FROM posts", []));
+    scan("post_contribs", db.all("SELECT id, videos, video_covers FROM post_contribs", []));
+    return { videos: out };
+  },
+
+  /** 把 (table,id) 这一行里的 from 路径替换为 to，并把封面映射一并迁移 */
+  replace(me, b) {
+    if (!me.is_admin) throw fail("只有管理员可以整理视频格式", 403);
+    const body = b || {};
+    const table = body.table === "post_contribs" ? "post_contribs" : "posts";
+    const id = Number(body.id);
+    const from = String(body.from || "");
+    const to = String(body.to || "");
+    if (!id || !from || !to || from === to) throw fail("替换参数不正确");
+    if (!/^\/api\/media\/[A-Za-z0-9._-]+$/.test(from) || !/^\/api\/media\/[A-Za-z0-9._-]+$/.test(to))
+      throw fail("视频路径不正确");
+    const row = db.get(`SELECT videos, video_covers FROM ${table} WHERE id = ?`, [id]);
+    if (!row) throw fail("记录不存在", 404);
+    let vids = [];
+    let covers = {};
+    try { vids = JSON.parse(row.videos || "[]"); } catch { vids = []; }
+    try { covers = JSON.parse(row.video_covers || "{}"); } catch { covers = {}; }
+    let n = 0;
+    vids = vids.map((v) => { if (String(v) === from) { n++; return to; } return v; });
+    if (Object.prototype.hasOwnProperty.call(covers, from)) {
+      const cv = covers[from];
+      delete covers[from];
+      covers[to] = cv;
+    }
+    if (body.cover && /^\/api\/media\/[A-Za-z0-9._-]+$/.test(String(body.cover))) covers[to] = String(body.cover);
+    db.run(`UPDATE ${table} SET videos = ?, video_covers = ?, updated_at = ? WHERE id = ?`,
+      [JSON.stringify(vids), JSON.stringify(covers), nowIso(), id]);
+    return { changed: n };
+  },
+
+  /** v5.2.3：批量回填存量视频的封面映射。
+      前端在浏览器里抽帧 → /api/upload 落成图片 → 这里只把「视频路径 → 封面路径」
+      补进 posts / post_contribs 的 video_covers；服务端不读视频、不解码、不转码。
+      ★ 只补空缺：已有封面的路径不覆盖；路径必须真实属于该行的 videos。
+      ★ 不碰 updated_at：回填封面不是用户新写内容，不该把别处的动态红点点亮。 */
+  setCovers(me, b) {
+    if (!me.is_admin) throw fail("只有管理员可以整理视频格式", 403);
+    const updates = b && Array.isArray(b.updates) ? b.updates : [];
+    if (!updates.length) return { updated: 0 };
+    if (updates.length > 500) throw fail("一次最多更新 500 条封面");
+    const mediaRe = /^\/api\/media\/[A-Za-z0-9._-]{1,120}$/;
+    const rows = new Map();
+    let updated = 0;
+    for (const it of updates) {
+      if (!it || typeof it !== "object") continue;
+      const table = it.table === "post_contribs" ? "post_contribs" : "posts";
+      const id = Number(it.id);
+      const p = String(it.path || "");
+      const cover = String(it.cover || "");
+      if (!id || !mediaRe.test(p) || !mediaRe.test(cover)) continue;
+      const key = `${table}:${id}`;
+      if (!rows.has(key)) {
+        const row = db.get(`SELECT videos, video_covers FROM ${table} WHERE id = ?`, [id]);
+        let vids = [];
+        let covers = {};
+        try { vids = JSON.parse((row && row.videos) || "[]"); } catch { vids = []; }
+        try { covers = JSON.parse((row && row.video_covers) || "{}"); } catch { covers = {}; }
+        if (!covers || typeof covers !== "object" || Array.isArray(covers)) covers = {};
+        rows.set(key, {
+          table, id, covers,
+          vids: Array.isArray(vids) ? vids.map(String) : [],
+          changed: false,
+        });
+      }
+      const rec = rows.get(key);
+      if (!rec.vids.includes(p)) continue;
+      if (rec.covers[p]) continue;
+      rec.covers[p] = cover;
+      rec.changed = true;
+      updated++;
+    }
+    for (const rec of rows.values()) {
+      if (!rec.changed) continue;
+      db.run(`UPDATE ${rec.table} SET video_covers = ? WHERE id = ?`,
+        [JSON.stringify(rec.covers), rec.id]);
+    }
+    return { updated };
+  },
+};
 const backup = {
   /* ★ v4.20.0（审查 C-1）：导出与恢复**权限对称**。
      原来这里收了 me 却完全没用 —— 任一家庭成员（乃至任何能自助注册的人）
@@ -3773,7 +3988,7 @@ function hookStatus(mod, cfg) {
  * @param {{method:string, pathname:string, query:URLSearchParams, body:any, me:object|null, ctx:{isAuthed:boolean}}} req
  * @returns {{status:number, json?:any, file?:string, download?:string}|null}  返回 null 表示未匹配到接口
  */
-async function handle({ method, pathname, query, body, me, token, recordsKey, ip }) {
+async function handle({ method, pathname, query, body, me, token, headers, recordsKey, ip }) {
   const seg = pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
   const [head, second, third] = seg;
   const is = (m) => method === m;
@@ -4472,6 +4687,34 @@ async function handle({ method, pathname, query, body, me, token, recordsKey, ip
   // 动态视频上传（v1.9.0）：第三条通道，上限比图片、附件都大一个量级
   if (head === 'upload-video' && is('POST')) {
     return { status: 201, json: await uploadVideo(me, body || {}) };
+  }
+  /* v5.2.2：413 自动降级用的分片通道。会话归属按 me.id 校验，
+     别人猜到 uploadId 也不能拼进自己的视频。 */
+  if (head === 'upload-video-session' && is('POST')) {
+    return { status: 201, json: await videoChunkInit(me, body || {}) };
+  }
+  if (head === 'upload-video-chunk' && is('POST')) {
+    const h = headers || {};
+    return { status: 200, json: await videoChunkPut(me, h['x-upload-id'], h['x-chunk-index'], body && body.raw) };
+  }
+  if (head === 'upload-video-finish' && is('POST')) {
+    return { status: 201, json: await videoChunkFinish(me, body || {}) };
+  }
+  if (head === 'upload-video-abort' && is('POST')) {
+    return { status: 200, json: await videoChunkAbort(me, (body || {}).uploadId) };
+  }
+
+  // v5.2.1：存量视频格式维护（列出 / 替换路径），仅管理员可用
+  if (head === 'videos' && second === 'inventory' && is('GET')) {
+    if (!me.is_admin) throw fail("只有管理员可以整理视频格式", 403);
+    return { status: 200, json: videoMaint.inventory() };
+  }
+  if (head === 'videos' && second === 'replace' && is('POST')) {
+    return { status: 200, json: videoMaint.replace(me, body || {}) };
+  }
+  // v5.2.3：存量视频封面回填（管理员，前端浏览器抽帧后批量写回映射）
+  if (head === 'videos' && second === 'covers' && is('POST')) {
+    return { status: 200, json: videoMaint.setCovers(me, body || {}) };
   }
 
   if (head === 'media' && is('GET') && second) {

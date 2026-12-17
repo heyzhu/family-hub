@@ -160,6 +160,9 @@
 <script src="repeat.js"></script>
 <!-- v4.21.0（W-7 第一刀切片）：消息模板编辑区独立成文件，必须在 app.js 之前加载 -->
 <script src="msg-tpl.js"></script>
+<!-- v5.2.1：视频上传前的浏览器端转码/抽帧库。同源单文件，暴露全局 Mediabunny；
+     用 script 标签而非 ESM，避免改动零构建前端与 CSP（script-src 'self'）。 -->
+<script src="vendor/mediabunny/mediabunny.min.cjs"></script>
 <script src="app.js"></script>
 </body>
 </html>
