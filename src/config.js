@@ -89,6 +89,13 @@ module.exports = {
   host: process.env.HOST || '0.0.0.0',
   dbPath: abs(process.env.DB_PATH || 'data/family.db'),
   uploadDir: abs(process.env.UPLOAD_DIR || 'data/uploads'),
+  /* v5.3.0（M1/P0-6）：每日自动备份的落盘目录。默认与数据库同目录下的 backups/，
+     Docker 部署时即 /data/backups（随 /data 卷持久化）。可用 BACKUP_DIR 显式覆盖。 */
+  backupDir: process.env.BACKUP_DIR
+    ? abs(process.env.BACKUP_DIR)
+    : path.join(path.dirname(abs(process.env.DB_PATH || 'data/family.db')), 'backups'),
+  /* v5.3.0（M1/P0-2）：上传 tar 归档恢复的请求体上限（MB）——流式写到临时文件，不进内存 */
+  backupUploadLimitMb: num(process.env.BACKUP_UPLOAD_LIMIT_MB, 1024),
   sessionTtlHours: num(process.env.SESSION_TTL_HOURS, 24),
   maxSessionsPerUser: num(process.env.MAX_SESSIONS_PER_USER, 10),
   // 单张图片上限。v1.5.0 从 5MB 提到 10MB：
@@ -120,7 +127,10 @@ module.exports = {
   // api.saveSettings），`videoMaxMb` 是运行时可变字段，maxVideoMb 退化为环境变量兜底默认值。
   maxVideoMb: num(process.env.MAX_VIDEO_MB, 50),
   videoMaxMb: num(process.env.MAX_VIDEO_MB, 50),
-  trustProxy: process.env.TRUST_PROXY !== '0',
+  /* v5.3.0（M1/P0-5，安全收紧）：默认**不信任** X-Forwarded-For / X-Forwarded-Proto。
+     直连部署保持未设置（= false）；只有确实位于可信反向代理之后才设 TRUST_PROXY=1。
+     原来默认信任 ⇒ 客户端随手伪造 X-Forwarded-For 就能绕过「按 IP 的登录失败退避」。 */
+  trustProxy: process.env.TRUST_PROXY === '1',
   allowRegister: process.env.ALLOW_REGISTER !== '0',
   // 站点名称：v1.8.0 起**可以由管理员在「家庭设置」里自定义**。
   //   取值优先级：settings 表里的 site_name → 这里的默认值。

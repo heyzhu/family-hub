@@ -63,7 +63,8 @@
       <label class="field fld"><input class="fld-inp" type="text" name="username" autocomplete="username" required placeholder="你的登录名"><span class="flab">用户名</span></label>
       <label class="field fld"><input class="fld-inp" type="password" name="password" autocomplete="current-password" required placeholder="密码"><span class="flab">密码</span></label>
       <button type="submit" class="btn-primary btn-block">登录</button>
-      <p class="auth-hint">登录后 <b>1 天内</b>再次打开本页面无需重新登录。</p>
+      <!-- v5.4.0（M2/P1-7）：文案由 app.js 的 applyConfig 按 sessionTtlHours 改写（默认 24 → 仍是「1 天内」） -->
+      <p class="auth-hint" id="login-ttl-hint">登录后 <b>1 天内</b>再次打开本页面无需重新登录。</p>
       <!-- v4.26.0：忘记密码入口。用 button 而不是 <a href="#">，避免误触锚点跳转/把地址栏改成 /#。 -->
       <p class="auth-hint auth-forgot">
       <button type="button" class="auth-link" data-act="forgot-open">忘记密码？</button>
@@ -154,15 +155,15 @@
 </div>
 
 <div id="modal-root"></div>
-<div id="toast-root" class="toast-root"></div>
+<!-- v5.5.0（M3/P2-1）：读屏播报 —— toast 容器作为礼貌的实时区域 -->
+<div id="toast-root" class="toast-root" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script src="lunar.js"></script>
 <script src="repeat.js"></script>
 <!-- v4.21.0（W-7 第一刀切片）：消息模板编辑区独立成文件，必须在 app.js 之前加载 -->
 <script src="msg-tpl.js"></script>
-<!-- v5.2.1：视频上传前的浏览器端转码/抽帧库。同源单文件，暴露全局 Mediabunny；
-     用 script 标签而非 ESM，避免改动零构建前端与 CSP（script-src 'self'）。 -->
-<script src="vendor/mediabunny/mediabunny.min.cjs"></script>
+<!-- v5.4.0（M2/P1-1）：视频转码库 mediabunny（约 750KB）不再同步加载 ——
+     改由 app.js 的 loadMediabunny() 在用户选中视频时按需注入同源脚本（CSP script-src 'self' 仍满足）。 -->
 <script src="app.js"></script>
 </body>
 </html>

@@ -88,7 +88,7 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ## 界面一览
 
-<p align="center"><sub>以下均为产品真实界面（v5.2.0 本机实拍），手机端 10 屏 + 桌面端 4 屏。</sub></p>
+<p align="center"><sub>以下均为产品真实界面（v5.5.0 本机实拍），手机端 10 屏 + 桌面端 4 屏。</sub></p>
 
 <table>
   <tr>
@@ -99,7 +99,7 @@ node server.js          # 默认 3455 端口，数据落在 ./data
   <tr>
     <td align="center"><img src="docs/screenshots/05-动态详情.png" width="230" alt="动态详情" /><br /><sub>动态详情：正文、图片、点赞与评论</sub></td>
     <td align="center"><img src="docs/screenshots/06-记录本.png" width="230" alt="记录本" /><br /><sub>记录本：分类、列表与新建</sub></td>
-    <td align="center"><img src="docs/screenshots/07-记录详情.png" width="230" alt="记录详情" /><br /><sub>记录详情：勾选清单、图片附件与置顶编辑</sub></td>
+    <td align="center"><img src="docs/screenshots/07-记录详情.png" width="230" alt="记录详情" /><br /><sub>记录详情：勾选清单、分类与置顶编辑</sub></td>
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/08-记账.png" width="230" alt="记账" /><br /><sub>记账：本月支出卡 + 一句话输入</sub></td>
@@ -117,13 +117,21 @@ node server.js          # 默认 3455 端口，数据落在 ./data
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/desktop/08-记账.png" alt="桌面端记账" /><br /><sub>记账：本月支出卡与分类排行</sub></td>
-    <td align="center"><img src="docs/screenshots/desktop/10-我的.png" alt="桌面端我的" /><br /><sub>我的：家庭成员、查看入口与主题</sub></td>
+    <td align="center"><img src="docs/screenshots/desktop/10-我的.png" alt="桌面端我的" /><br /><sub>我的：身份卡、主题切换与设置分组</sub></td>
   </tr>
 </table>
 
 ---
 
 ## 更新记录
+
+### v5.5.0
+
+1. 备份更省心：每天自动备份一次，能检查备份好不好、能下载、能一键恢复；大备份也能恢复，恢复后数据不再缺项。
+2. 打开更快：首页一次加载完；图片默认用小缩略图；动态、记录本、待办内容多了会自动分批加载。
+3. 文件更安全：上传的图片和附件只有登录的家人能看；记录本上锁后，里面的图片和附件也一起锁住。
+4. 用起来更顺手：可以用链接直接打开某一页；弹窗按 Esc 就能关；按 Ctrl+K 快速找功能；点赞立刻有反应。
+5. 修了一批小毛病：偶发打开报错、视频处理组件加载失败、大备份恢复失败、恢复后部分内容丢失等问题。
 
 ### v5.2.3
 
@@ -161,7 +169,7 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 | [② 企业微信推送配置](docs/tutorials/02-企业微信推送配置.md) | 微信里收提醒、发一句「今天买菜 30 元」直接记账 |
 | [③ 企业微信消息代理](docs/tutorials/03-企业微信消息代理.md) | 家宽动态 IP 导致企微报 `60020` 时的固定出口方案 |
 | [④ 钉钉与飞书推送配置](docs/tutorials/04-钉钉与飞书推送配置.md) | 提醒发到家庭群，一个 Webhook 搞定 |
-| [⑤ AI 接入（千问）](docs/tutorials/05-AI接入-千问.md) | 拍小票自动识别金额与分类 |
+| [⑤ AI 接入（OpenAI 兼容平台）](docs/tutorials/05-AI接入-OpenAI兼容.md) | 拍小票自动识别金额与分类 |
 
 代理方案附可直接部署的完整代码：[`docs/tutorials/tools/wecom-relay.js`](docs/tutorials/tools/wecom-relay.js)（约 130 行，只用 Node 内置模块）。
 
@@ -177,8 +185,8 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 ## 数据与备份
 
 - 数据都在启动目录的 `data/`：`family.db` + `uploads/`。
-- 备份：**我的 → 数据备份 → 导出备份**，或停服务后整目录拷贝。
-- 恢复：同页面上传备份文件，或把 `data/` 换回去再启动。
+- 备份：**我的 → 数据备份**可以查看备份列表、立即备份、校验与下载（默认每天自动备份一次）；也可停服务后整目录拷贝。
+- 恢复：同页面上传备份文件或按备份条一键恢复，或把 `data/` 换回去再启动。
 - 升级：换镜像 / fpk 后重启即可，**老库启动时自动补列**，不需要手工迁移。
 
 ---
@@ -201,4 +209,4 @@ node server.js          # 默认 3455 端口，数据落在 ./data
 
 ## 版本与许可
 
-当前版本 **5.2.3**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。
+当前版本 **5.5.0**。许可见 [LICENSE](LICENSE)（AGPL-3.0）。

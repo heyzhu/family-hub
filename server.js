@@ -12,6 +12,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');   // v5.0.9：静态资源 gzip（Node 内置，零依赖）
+const crypto = require('node:crypto'); // v5.3.0：备份上传临时文件名
 
 // Node 22 会把内置 SQLite 标记为实验特性并打印警告，这里静音掉，保持启动日志干净
 const originalEmitWarning = process.emitWarning;
@@ -31,12 +32,17 @@ const notify = require('./src/notify');
 const bills = require('./src/bills');   // v2.0.0 家庭记账（日报/月报定时推送）
 const wecom = require('./src/wecom');   // v4.5.0 企业微信自建应用（需求 5）
 const urge = require('./src/urge');     // v4.6.0 待办「催促完成」（需求 3）
+const backup = require('./src/backup'); // v5.3.0（M1/P0-2 + P0-6）：落盘备份 / 每日热备 / 流式恢复
 
 /* ── 静态资源 ───────────────────────────────────────────── */
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  /* v5.3.0（M1/P0-3）：.cjs / .mjs 必须声明为 JavaScript —— 否则 vendor/mediabunny/mediabunny.min.cjs
+     会被发成 application/octet-stream，在 X-Content-Type-Options: nosniff 下浏览器直接拒绝执行。 */
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
@@ -117,7 +123,12 @@ const MIME = {
  *   FRAME_ANCESTORS="'self' https://nas.example.cn:5666"
  * 一旦显式配置，就完全按配置来（配置者自己承担拼错的后果，日志会打出来）。
  */
-const FRAME_ANCESTORS = String(process.env.FRAME_ANCESTORS || '').trim() || "'self' http: https:";
+/* v5.3.0（M1/P0-5，安全收紧）：
+   历史默认是 `'self' http: https:` —— 相当于允许任意 http/https 页面把本应用放进 iframe
+   （点击劫持面）。现在默认收敛为 `'self'`；需要嵌入飞牛 NAS 门户等场景时，
+   显式设置环境变量放开，例如 FRAME_ANCESTORS="'self' http: https:" 或只写具体源。
+   一旦显式配置，就完全按配置来（配置者自己承担拼错的后果）。 */
+const FRAME_ANCESTORS = String(process.env.FRAME_ANCESTORS || '').trim() || "'self'";
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -171,52 +182,50 @@ function escAttr(v) {
 }
 
 /**
- * 读 index.html 并做「路径前缀适配」（v4.3.2，仅当配了 BASE_PATH 时生效）。
+ * 读 index.html 并做「路径前缀适配」（v4.3.2）与资源指纹改写（v5.4.0 / M2/P1-1）。
  *
- * 为什么必须做这一步：飞牛统一网关把应用挂在 /app/<appname> 下，
- * 页面地址因此变成 https://域名:5666/app/familyhub。这时页面里写的
- * `href="styles.css"`、`src="app.js"` 这类**相对路径**会被浏览器解析成
- * /app/styles.css、/app/app.js —— 全都取不到，表现为「白屏 / 没样式」。
- * 前端要调接口的 /api/* 是绝对路径，不带前缀同样打不到应用。
- *
- * 所以这里一次做两件事（无前缀时**原样返回**，旧行为一字不变）：
+ * 为什么必须做前缀适配：飞牛统一网关把应用挂在 /app/<appname> 下，页面里的
+ * `href="styles.css"`、`src="app.js"` 这类相对路径会被浏览器解析成 /app/styles.css……
+ * 所以这里一次做两件事（无前缀时只做资源指纹这一件）：
  *   ① 把所有相对资源引用改写成带前缀的绝对路径；
  *   ② 注入 `<meta name="fh-base">`，供 public/app.js 拼接口地址时使用。
  *
- * ★ v4.20.0（审查 S-1a）：这里原本注入的是
- *     `<script>window.__FH_BASE__=...</script>`
- *   而本服务自己发的 CSP 是 `script-src 'self'` —— 内联脚本**一律被浏览器拒绝执行**
- *   （index.html 的注释里自己就写着这条规则）。于是 `window.__FH_BASE__` 永远是
- *   undefined，改写成 meta 标签后不触发任何脚本执行策略，也不需要 nonce/hash。
+ * ★ v4.20.0（审查 S-1a）：注入的是 meta 标签而不是内联脚本（CSP 是 script-src 'self'）。
+ * ★ v5.4.0（M2/P1-1）：把 index.html 里的 8 个本地资源引用换成内容指纹名
+ *   （app.js → app.<sha256 前 8 位>.js）。带指纹的资源由静态服务回 immutable 长缓存，
+ *   二次打开时浏览器不再请求它们；index.html 自身保持 no-cache，改版后指纹名一变即失效。
  */
 function renderIndexHtml(filePath, base) {
-  if (!base) return fs.readFileSync(filePath, 'utf8');
-
-  /* v4.3.2 需求 3：改写结果按「文件 mtime + 前缀」缓存。
-     改写本身只是一次正则替换，但 index.html 是**每次打开页面都要走**的热路径；
-     在 NAS 上每次读盘 + 建 Buffer 也是实打实的开销。
-     mtime 变了自然失效，改完源码刷新即生效，不会看到旧页面。 */
+  /* 改写结果按「文件 mtime + 前缀 + 全部指纹」缓存：index.html 是每次打开页面都要走的热路径。 */
   const st = fs.statSync(filePath);
-  const key = `${st.mtimeMs}|${st.size}|${base}`;
+  const key = `${st.mtimeMs}|${st.size}|${base || ''}|${assetVersion}`;
   if (indexCache.key === key) return indexCache.html;
 
   let html = fs.readFileSync(filePath, 'utf8');
   // 先注入 base —— 此时 <script src="app.js"> 还是原样，最容易定位
-  const inject = `<meta name="fh-base" content="${escAttr(base)}">`;
-  if (html.includes('<script src="app.js"></script>')) {
-    html = html.replace('<script src="app.js"></script>', inject + '\n<script src="app.js"></script>');
-  } else {
-    html = html.replace(/<head([^>]*)>/i, (m, attrs) => `<head${attrs}>\n${inject}`);
+  if (base) {
+    const inject = `<meta name="fh-base" content="${escAttr(base)}">`;
+    if (html.includes('<script src="app.js"></script>')) {
+      html = html.replace('<script src="app.js"></script>', inject + '\n<script src="app.js"></script>');
+    } else {
+      html = html.replace(/<head([^>]*)>/i, (m, attrs) => `<head${attrs}>\n${inject}`);
+    }
   }
 
+  // 资源指纹：app.js → app.<sha8>.js 等（只换 src=/href= 的精确引用）
+  html = applyAssetRefs(html);
+
   // 再把相对引用改成绝对：排掉已经是绝对的（/ 开头）、外链、data:、锚点
-  html = html.replace(
-    /\b(src|href)="(?!https?:|\/|data:|#)([^"]*)"/g,
-    (m, attr, rel) => `${attr}="${base}/${rel.replace(/^\.\//, '')}"`,
-  );
+  if (base) {
+    html = html.replace(
+      /\b(src|href)="(?!https?:|\/|data:|#)([^"]*)"/g,
+      (m, attr, rel) => `${attr}="${base}/${rel.replace(/^\.\//, '')}"`,
+    );
+  }
   indexCache = { key, html };
   return html;
 }
+
 
 /**
  * v4.26.0（P0）：带 HTTP Range 的文件输出 —— 200 / 206 / 416 / HEAD。
@@ -310,73 +319,115 @@ function sendFileRange(req, res, filePath, headers) {
   fs.createReadStream(filePath).pipe(res);
 }
 
-/* ── v5.0.9（B 项）：静态资源 gzip ──────────────────────────────
+/* ── v5.4.0（M2/P1-1）：静态资源指纹 + 预压缩（brotli / gzip）────────────
  *
- * app.js(728KB) + styles.css(190KB) + tokens.css(13KB) 约 931KB，冷启动每次全量传。
- * gzip 后约 210KB —— 首屏传输减 77%。
- *
- * ★ 三个必须守住的约束（任何一条错了都会引入比「慢」严重得多的问题）：
- *   1. **只压文本**。图片/视频/zip 本来就压过，再 gzip 纯浪费 CPU 且可能让
- *      客户端拿到的字节数对不上。判定按扩展名白名单，不看请求头。
- *   2. **Range 请求绝不压缩**。206 的 Content-Range 说的是「原文件哪一段」，
- *      压完字节全变了，客户端按偏移拼出来的就是坏数据（视频直接花屏）。
- *   3. **ETag 必须带编码维度**。同一份文件有 gzip / identity 两种表示，
- *      共用一个 ETag 会让「先拿到 gzip 版、再验 identity 版」的客户端拿到 304，
- *      然后用解压后的字节去当原文件 —— 经典缓存投毒。
- *      所以压缩版的 ETag 加 `-gzip` 后缀，两者互不命中。
- *
- * 压缩结果按「mtime + size」缓存：NAS 上 CPU 弱，每次请求现压 728KB 要几十毫秒，
- * 缓存后只压一次。文件改了 mtime 变，自然失效。
+ * 指纹：启动时对 index.html 引用的 8 个本地资源算 sha256 前 8 位（app.js → app.<sha8>.js）。
+ *       不落盘副本 —— 内存里保存「指纹名 → 源文件」映射，请求指纹名直接映射回源文件
+ *       （只读挂载 / 任意运行目录都可用，也不会在 public 里留下改版残留文件）。
+ *       指纹名资源回 `Cache-Control: public, max-age=31536000, immutable`；
+ *       index.html 永远 no-cache（它变了才会换新指纹名）。
+ * 预压缩：文本类静态资源压在内存里（br quality 4 + gzip level 6），按 Accept-Encoding 优先 br，
+ *       其次 gzip。缓存键 = 文件 mtime + size（HTML 再加前缀与指纹版本），文件改了自然失效。
+ *       ★ ETag 必须带编码维度（-br / -gzip）：同一份文件有 br / gzip / identity 三种表示，
+ *         共用一个 ETag 会在「先拿 br 再验 identity」时命中 304 → 缓存投毒。
+ *       ★ Range 请求绝不压缩（206 的 Content-Range 说的是原始字节偏移）。
  */
-const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg', '.txt', '.md', '.csv', '.xml']);
-const gzipCache = new Map();
+const COMPRESSIBLE = new Set(['.html', '.js', '.cjs', '.mjs', '.css', '.json', '.webmanifest', '.svg', '.txt', '.md', '.csv', '.xml']);
+const HASH_NAME_RE = /\.[0-9a-f]{8}\.[A-Za-z0-9]+$/;
+const encCache = new Map();
 
-/**
- * ★ 缓存键必须含 base：HTML 在带网关前缀时会被 renderIndexHtml 改写成另一份内容
- * （注入 fh-base + 把相对路径改成绝对），同一份 index.html 在不同前缀下字节不同。
- * 若键里没有 base，「直连」与「/app/familyhub」会共用同一份压缩结果 ——
- * 表现就是前缀串味：直连打开过之后，带前缀访问拿到的 HTML 里没有 fh-base，
- * 资源全部 404。suffix 就是用来区分这一维的。
- */
-function gzipOf(filePath, stat, raw, suffix = '') {
-  const key = `${filePath}|${stat.mtimeMs}|${stat.size}|${suffix}`;
-  const hit = gzipCache.get(key);
-  if (hit) return hit;
-  const gz = zlib.gzipSync(raw, { level: 6 });
-  /* 只留当前这一份：静态资源数量有限，但改版后会残留旧条目。 */
-  if (gzipCache.size > 64) gzipCache.clear();
-  gzipCache.set(key, gz);
-  return gz;
+/** 启动时计算资源指纹（模块加载即执行一次；运行期改 public 文件要重启才生效 —— 与线上一致） */
+const ASSET_NAMES = ['theme-boot.js', 'tokens.css', 'styles.css', 'ui.css', 'lunar.js', 'repeat.js', 'msg-tpl.js', 'app.js'];
+const assetMap = new Map();   // 源相对路径 → 指纹相对路径（如 'app.js' → 'app.1a2b3c4d.js'）
+const assetReal = new Map();  // 指纹相对路径 → 源文件绝对路径
+let assetVersion = '';
+
+function buildAssetHashes() {
+  assetMap.clear();
+  assetReal.clear();
+  const parts = [];
+  for (const rel of ASSET_NAMES) {
+    const abs = path.join(config.publicDir, rel);
+    let buf;
+    try { buf = fs.readFileSync(abs); } catch { continue; }
+    const h = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
+    const ext = path.extname(rel);
+    const hashed = rel.slice(0, rel.length - ext.length) + '.' + h + ext;
+    assetMap.set(rel, hashed);
+    assetReal.set(hashed, abs);
+    parts.push(rel + '=' + h);
+  }
+  assetVersion = parts.join(',');
+}
+buildAssetHashes();
+
+/** 指纹相对路径（不带前导斜杠）→ 源文件绝对路径；不是指纹名返回空串 */
+function assetRealOf(rel) {
+  return assetReal.get(String(rel || '').replace(/^\/+/, '')) || '';
 }
 
-function sendFile(req, res, filePath, { download, base } = {}) {
+/** 把 index.html 里的源资源引用换成指纹名（src="app.js" → src="app.<sha8>.js"） */
+function applyAssetRefs(html) {
+  let out = html;
+  for (const [rel, hashed] of assetMap) {
+    out = out.split('src="' + rel + '"').join('src="' + hashed + '"');
+    out = out.split('href="' + rel + '"').join('href="' + hashed + '"');
+  }
+  return out;
+}
+
+/** 取得一份文本静态资源的 br / gzip 预压缩结果（按 mtime + size + suffix 缓存） */
+function compressedOf(filePath, stat, raw, suffix = '') {
+  const key = `${filePath}|${stat.mtimeMs}|${stat.size}|${suffix}`;
+  const hit = encCache.get(key);
+  if (hit) return hit;
+  const out = {
+    gz: zlib.gzipSync(raw, { level: 6 }),
+    br: zlib.brotliCompressSync(raw, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+      },
+    }),
+  };
+  if (encCache.size > 80) encCache.clear();
+  encCache.set(key, out);
+  return out;
+}
+
+function sendFile(req, res, filePath, { download, base, hashed } = {}) {
   const ext = path.extname(filePath).toLowerCase();
-  /* v4.27.0：.webmanifest 也要 no-cache。它是「安装清单」——浏览器在**安装那一刻**
-     才去读它，缓存 600s 会让「刚改的图标 / 刚换的名字」装到主屏还是旧的样子；
-     而它本身只有 700 字节，配合 ETag 每次 304 几乎没有成本。
-     .html 同理由（改完刷新即生效）。 */
+  /* v4.27.0：.html / .webmanifest 永远 no-cache（改完刷新即生效，配合 ETag 304 几乎零成本）。 */
   const revalidate = ext === '.html' || ext === '.webmanifest';
+  /* v5.4.0（M2/P1-1）：带内容指纹的资源一年强缓存 + immutable；其余静态仍 10 分钟 */
+  const isHashed = !!hashed || HASH_NAME_RE.test(path.basename(filePath));
   const headers = {
     ...SECURITY_HEADERS,
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': revalidate ? 'no-cache' : 'public, max-age=600',
+    'Cache-Control': revalidate ? 'no-cache'
+      : (isHashed ? 'public, max-age=31536000, immutable' : 'public, max-age=600'),
   };
   if (download) headers['Content-Disposition'] = `attachment; filename="${download}"`;
 
-  /* v5.0.9（B）：能压就压。条件是「文本类型 + 客户端支持 gzip + 没带 Range +
-     不是下载（下载要给原始字节，压缩后 Content-Length 与文件名语义对不上）」。 */
+  /* v5.4.0（M2/P1-1）：预压缩响应 —— 按 Accept-Encoding 优先 br，其次 gzip；文本类型 +
+     非 Range + 非下载才参与。HEAD 同样返回压缩后的 Content-Length（只是不发 body）。 */
   const acceptEnc = req && req.headers ? String(req.headers['accept-encoding'] || '') : '';
-  const wantsGzip = /\bgzip\b/i.test(acceptEnc) && !req.headers.range && !download
-    && COMPRESSIBLE.has(ext) && req.method !== 'HEAD';
-  if (wantsGzip) {
+  const wantsBr = /\bbr\b/i.test(acceptEnc);
+  const wantsGzip = /\bgzip\b/i.test(acceptEnc);
+  const canZip = (wantsBr || wantsGzip) && !req.headers.range && !download && COMPRESSIBLE.has(ext);
+  if (canZip) {
     const stat = fs.statSync(filePath);
     /* 小文件不压：省下的几十字节抵不过多一次解包与缓存条目。 */
     if (stat.size >= 1024) {
-      const body = ext === '.html' && base
+      const body = ext === '.html'
         ? Buffer.from(renderIndexHtml(filePath, base), 'utf8')
         : fs.readFileSync(filePath);
-      const gz = gzipOf(filePath, stat, body, ext === '.html' && base ? base : '');
-      const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}-gzip"`;
+      const suffix = ext === '.html' ? `${base || ''}|${assetVersion}` : '';
+      const enc = compressedOf(filePath, stat, body, suffix);
+      const useBr = wantsBr;
+      const buf = useBr ? enc.br : enc.gz;
+      const tag = useBr ? 'br' : 'gzip';
+      const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}-${tag}"`;
       const inm = String(req.headers['if-none-match'] || '');
       if (inm && inm.split(',').some((x) => x.trim().replace(/^W\//, '') === etag)) {
         res.writeHead(304, { ...headers, ETag: etag, Vary: 'Accept-Encoding', 'Content-Length': 0 });
@@ -385,26 +436,27 @@ function sendFile(req, res, filePath, { download, base } = {}) {
       }
       res.writeHead(200, {
         ...headers,
-        'Content-Encoding': 'gzip',
+        'Content-Encoding': tag,
         Vary: 'Accept-Encoding',
         ETag: etag,
-        'Content-Length': gz.length,
+        'Content-Length': buf.length,
       });
-      res.end(gz);
+      res.end(req.method === 'HEAD' ? undefined : buf);
       return;
     }
   }
 
-  // HTML 且配了前缀 → 走内存改写（改动后长度会变，Content-Length 必须按实际算）
-  if (ext === '.html' && base) {
+  // HTML（无论有无网关前缀）都要过内存改写：注入 fh-base / 资源指纹名 / 相对路径补前缀
+  if (ext === '.html') {
     const body = Buffer.from(renderIndexHtml(filePath, base), 'utf8');
     res.writeHead(200, { ...headers, 'Content-Length': body.length });
-    res.end(body);
+    res.end(req.method === 'HEAD' ? undefined : body);
     return;
   }
 
   sendFileRange(req, res, filePath, headers);
 }
+
 
 function serveStatic(req, res, pathname, base) {
   /* v4.20.0（审查 W-4）：`GET /%E0%A4%A` 这类非法百分号编码会让 decodeURIComponent
@@ -419,16 +471,24 @@ function serveStatic(req, res, pathname, base) {
   }
   if (rel === '/' || rel === '') rel = '/index.html';
   // 归一化后校验前缀，杜绝 ../ 目录穿越
-  const full = path.resolve(config.publicDir, '.' + path.posix.normalize(rel));
+  let full = path.resolve(config.publicDir, '.' + path.posix.normalize(rel));
+  let hashedReq = false; // v5.4.0：本次请求用的是指纹名（映射回源文件后仍按指纹名给长缓存）
   if (!full.startsWith(config.publicDir + path.sep) && full !== config.publicDir) {
     res.writeHead(403, SECURITY_HEADERS).end('Forbidden');
     return;
   }
+  /* v5.4.0（M2/P1-1）：<name>.<sha8>.<ext> 是 index.html 引用的指纹名 —— 映射回源文件（不落盘副本） */
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }).end('404 Not Found');
-    return;
+    const mapped = assetRealOf(rel);
+    if (mapped) {
+      full = mapped;
+      hashedReq = true;
+    } else {
+      res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }).end('404 Not Found');
+      return;
+    }
   }
-  sendFile(req, res, full, { base });
+  sendFile(req, res, full, { base, hashed: hashedReq });
 }
 
 /* ── 请求体 ─────────────────────────────────────────────── */
@@ -504,11 +564,49 @@ function readRawBody(req, limitMb) {
   });
 }
 
+/**
+ * v5.3.0（M1/P0-2）：请求体流式写入临时文件（不把大请求体读进内存）。
+ * 超限时停止写入并返回 413（先 req.resume() 排空剩余字节，保证客户端能读到 JSON 错误）。
+ */
+function readBodyToFile(req, limitMb, filePath) {
+  return new Promise((resolve, reject) => {
+    const limit = limitMb * 1024 * 1024;
+    let size = 0;
+    let failed = false;
+    const out = fs.createWriteStream(filePath);
+    out.on('error', (err) => { if (!failed) { failed = true; reject(err); } });
+    out.on('drain', () => { if (!failed) req.resume(); });
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > limit) {
+        failed = true;
+        out.destroy();
+        reject(Object.assign(
+          new Error(`上传内容过大（已超过 ${limitMb}MB 上限）。请改用较小的备份文件，或把 BACKUP_UPLOAD_LIMIT_MB 调大后重启服务。`),
+          { status: 413, code: 'BODY_TOO_LARGE' },
+        ));
+        req.resume();
+        return;
+      }
+      if (!out.write(chunk)) req.pause();
+    });
+    req.on('end', () => {
+      if (failed) return;
+      out.end(() => { if (!failed) resolve({ size, path: filePath }); });
+    });
+    req.on('error', (err) => { if (!failed) { failed = true; reject(err); } });
+  });
+}
+
+/** v5.3.0（M1/P0-2）：旧 JSON 恢复通道上限 = max(通用上限 74MB, 500MB)；新 tar 通道用 config.backupUploadLimitMb */
+const RESTORE_BODY_LIMIT_MB = Math.max(bodyHeadroomMb(), 500);
+
 /* ── 公开接口（无需登录） ───────────────────────────────── */
 
 /* ★ v4.26.0：忘记密码的两个接口必须在公开名单里 —— 它们的前提就是「登录不进去」。
    漏了这里会出现最荒诞的故障：用户点「忘记密码」，接口回「需要登录」。 */
-const PUBLIC_API = new Set(['/api/config', '/api/register', '/api/login', '/api/forgot-password', '/api/reset-password']);
+const PUBLIC_API = new Set(['/api/config', '/api/health', '/api/register', '/api/login', '/api/forgot-password', '/api/reset-password']);
 
 /* ── v5.0.9：创建型接口的幂等白名单 ───────────────────────────
    ★ 只收「点一次就多出一条内容」的接口。改 / 删 / 查一律不进：
@@ -735,6 +833,8 @@ async function handleRequest(req, res) {
   }
 
   let body = null;
+  /* v5.3.0（M1/P0-2）：上传的 tar 归档流式落到数据卷上的临时文件，恢复完由本函数兜底删除 */
+  let tmpUpload = '';
   /* v5.2.2：分片接口收的是原始字节，不能按 JSON 解析。
      这一支必须在通用 JSON 分支之前，否则二进制分片会被当成坏 JSON 直接 400。 */
   if (method === 'POST' && pathname === '/api/upload-video-chunk') {
@@ -743,6 +843,38 @@ async function handleRequest(req, res) {
     } catch (err) {
       sendJson(res, err.status || 400, { error: err.message || '分片读取失败' });
       return;
+    }
+  } else if (method === 'POST' && pathname === '/api/backup/restore-upload') {
+    /* v5.3.0（M1/P0-2）：tar 归档恢复 —— 原始字节流式落盘，不再要求整个归档进内存 */
+    try {
+      fs.mkdirSync(backup.DIR, { recursive: true });
+      tmpUpload = path.join(backup.DIR, '.upload-' + process.pid + '-' + Date.now().toString(36) + '-'
+        + crypto.randomBytes(4).toString('hex') + '.tar');
+      await readBodyToFile(req, config.backupUploadLimitMb, tmpUpload);
+      body = { tarPath: tmpUpload };
+    } catch (err) {
+      if (tmpUpload) { try { fs.unlinkSync(tmpUpload); } catch { /* 忽略 */ } }
+      sendJson(res, err.status || 400, { error: err.message || '备份归档接收失败' });
+      return;
+    }
+  } else if (method === 'POST' && pathname === '/api/restore') {
+    /* v5.3.0（M1/P0-2）：旧 JSON 恢复通道保留（兼容），但上限提到 max(74MB, 500MB)，
+       且先流式落临时文件再解析 —— 不再被通用 74MB 上限拦成 413 */
+    const tmp = path.join(backup.DIR, '.restore-json-' + process.pid + '-' + crypto.randomBytes(4).toString('hex') + '.json');
+    try {
+      fs.mkdirSync(backup.DIR, { recursive: true });
+      await readBodyToFile(req, RESTORE_BODY_LIMIT_MB, tmp);
+      try {
+        const text = fs.readFileSync(tmp, 'utf8');
+        body = text ? JSON.parse(text) : null;
+      } catch {
+        throw Object.assign(new Error('请求体不是合法 JSON'), { status: 400 });
+      }
+    } catch (err) {
+      sendJson(res, err.status || 400, { error: err.message || '请求体解析失败' });
+      return;
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
     }
   } else if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
     try {
@@ -785,11 +917,14 @@ async function handleRequest(req, res) {
     if (status >= 500) {
       if (err && err.code) console.error('[api]', method, pathname, status, err.code, err.message);
       else console.error('[api]', method, pathname, err);
+      try { jsonlog.log('error', 'api.error', { method, path: pathname, status, code: (err && err.code) || '', message: (err && err.message) || '' }); } catch { /* 忽略 */ }
     }
     const payload = { error: (err && err.message) || '服务器内部错误' };
     if (err && err.code) payload.code = err.code;
     sendJson(res, status, payload);
     return;
+  } finally {
+    if (tmpUpload) { try { fs.unlinkSync(tmpUpload); } catch { /* 忽略 */ } }
   }
 
   if (!result) {
@@ -814,6 +949,18 @@ async function handleRequest(req, res) {
   /* v2.0.0：直接回一段文本（目前只有账单 CSV 导出用）。
      以前只有 file / json 两种，CSV 若走 json 会被包成 JSON 字符串、
      Content-Type 也变成 application/json —— 用户下下来的 .csv 双击打不开。 */
+  /* v5.3.0（M1/P0-2）：流式响应（备份 tar 下载）—— 直接 pipe，不把整份归档放进内存 */
+  if (result.stream) {
+    res.writeHead(result.status || 200, {
+      ...SECURITY_HEADERS,
+      ...headers,
+      ...(result.headers || {}),
+    });
+    result.stream.on('error', () => { try { res.destroy(); } catch { /* 忽略 */ } });
+    result.stream.pipe(res);
+    return;
+  }
+
   if (result.text != null) {
     const body = Buffer.from(String(result.text), 'utf8');
     const textHeaders = {
@@ -851,7 +998,11 @@ async function handleRequest(req, res) {
            把 A 的图回给 B，或把 401 缓存住导致「明明登录了还是碎图」。
          · 不可变：文件名由服务端生成（时间戳+随机字节），内容永不改写，
            所以可以 `immutable` —— 配合 A 项的 304，图片二次访问零请求。 */
-      'Cache-Control': 'private, max-age=604800, immutable',
+      /* v5.4.0（M2/P1-5）：私有媒体（私密动态 / 可见名单 / 记录本锁 / 未引用 / 孤儿）只给 5 分钟短缓存；
+         家庭资源（含头像）保持 7 天 immutable。附件下载仍是 no-store（下面覆盖）。 */
+      'Cache-Control': result.mediaCache === 'short'
+        ? 'private, max-age=300'
+        : 'private, max-age=604800, immutable',
       Vary: 'Cookie',
     };
     // 附件走下载（带上原始文件名）；图片走内联预览。
@@ -885,10 +1036,12 @@ function wrapHandler(handler, label) {
       const cost = Date.now() - t0;
       if (cost >= SLOW_REQUEST_MS) {
         console.warn(`[slow] ${label} ${req.method} ${req.url} ${cost}ms`);
+        try { jsonlog.log('warn', 'http.slow', { label, method: req.method, url: String(req.url || '').slice(0, 200), ms: cost }); } catch { /* 忽略 */ }
       }
     });
     Promise.resolve(handler(req, res)).catch((err) => {
       console.error('[server]', req.method, req.url, err);
+      try { jsonlog.log('error', 'server.error', { method: req.method, url: String(req.url || '').slice(0, 200), message: (err && err.message) || String(err) }); } catch { /* 忽略 */ }
       try {
         if (!res.headersSent) res.writeHead(500, SECURITY_HEADERS).end('服务器内部错误');
         else res.end();
@@ -905,18 +1058,31 @@ const socketServer = config.socketPath ? http.createServer(wrapHandler(handleReq
 /* ── 启动 ───────────────────────────────────────────────── */
 
 auth.pruneExpiredSessions();
+/* v5.5.0（M3/P2-4）：结构化 JSON 日志（数据目录 logs/app-YYYY-MM-DD.log，按天轮转）+ 调度租约锁 */
+const jsonlog = require('./src/jsonlog');
+const locks = require('./src/locks');
+try { jsonlog.prune(); } catch { /* 忽略 */ }
+jsonlog.log('info', 'server.start', { version: config.version, port: config.port, dbKind: db.kind });
+/* v5.4.0（M2/P1-5）：启动回填 media_files（幂等）—— 历史图片/附件获得归属，之后 /api/media 才能鉴权 */
+try { require('./src/mediafiles').backfill(); } catch (err) { console.error('[mediafiles] 回填失败：', err && err.message); }
 reminders.start();          // 待办邮件提醒：每分钟扫描一次到点事项
 /* v1.9.0：内容变更通知的「到点冲刷」。
    管理员设了汇总时间或深夜免打扰后，变更事件会先攒在内存队列里，
    由这个心跳每分钟检查一次该不该发。放在这里而不是 notify.js 内部，
    是为了避免 notify ↔ reminders 互相 require 造成的循环依赖。 */
 const notifyTimer = setInterval(() => {
-  try {
-    const r = notify.flushDue();
-    if (r.sent) console.log(`[notify] 汇总通知已发出（${r.sent} 条，队列还剩 ${r.pending} 条）`);
-  } catch (err) {
-    console.error('[notify] 汇总发送失败：', err && err.message);
-  }
+  /* v5.5.0（M3/P2-4）：先抢调度租约锁再冲刷（多实例不重复发） */
+  Promise.resolve()
+    .then(() => locks.withLock('notify-flush', 55 * 1000, () => notify.flushDue()))
+    .then((res) => {
+      if (!res || res.skipped) return;
+      const r = res.out;
+      if (r && r.sent) console.log(`[notify] 汇总通知已发出（${r.sent} 条，队列还剩 ${r.pending} 条）`);
+    })
+    .catch((err) => {
+      console.error('[notify] 汇总发送失败：', err && err.message);
+      jsonlog.log('error', 'notify.flush', { error: (err && err.message) || String(err) });
+    });
 }, 60 * 1000);
 notifyTimer.unref();
 /* v2.0.0：家庭记账的日报 / 月报推送。
@@ -924,6 +1090,9 @@ notifyTimer.unref();
      「定时任务独立新增，不影响原有定时服务」。bills 内部自己带幂等标记
      （bill_report_last_day / bill_report_last_month），重启后不会重复发。 */
 bills.start();
+/* v5.3.0（M1/P0-6）：每日自动备份（backup_time，默认 03:30 墙钟；启动后立即检查补跑）。
+   设 BACKUP_AUTO=0 可关闭（测试 / 只想手动备份的部署）。 */
+backup.start();
 /* v4.6.0 需求 3：待办「催促完成」的企业微信催办。
    ★ 独立定时器（第 4 个），与邮件提醒 / 内容通知 / 记账报表互不干扰。
      每分钟扫一次，靠每条待办自己的 urge_last_at + urge_minutes 决定这一轮该不该催，
@@ -931,13 +1100,18 @@ bills.start();
    ★ 只在企业微信配置完整时才真的发消息；没配就整段空转（不会污染日志）。 */
 const urgeTimer = setInterval(() => {
   Promise.resolve()
-    .then(() => urge.tickUrge())
-    .then((r) => {
+    .then(() => locks.withLock('urge-tick', 55 * 1000, () => urge.tickUrge()))
+    .then((res) => {
+      if (!res || res.skipped) return;
+      const r = res.out;
       if (!r) return;
       if (r.sent) console.log(`[urge] 已通过企业微信催促 ${r.sent} 条待办`);
       if (r.errors.length) console.error('[urge] 催促失败：', r.errors.join('；'));
     })
-    .catch((err) => console.error('[urge] 扫描异常：', err && err.message));
+    .catch((err) => {
+      console.error('[urge] 扫描异常：', err && err.message);
+      jsonlog.log('error', 'urge.tick', { error: (err && err.message) || String(err) });
+    });
 }, 60 * 1000);
 urgeTimer.unref();
 const pruneTimer = setInterval(() => {

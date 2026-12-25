@@ -18,6 +18,7 @@
  */
 const { db } = require('./db');
 const config = require('./config');
+const locks = require('./locks'); // v5.5.0（M3/P2-4）：定时扫描的调度租约锁
 const mailer = require('./mailer');
 /* v4.7.0 需求 2：提醒不再只有邮件一条路。通道由**收件人自己**选（邮件 / 企业微信 / 两者），
    push 只依赖 db/config/wecom，不反向 require 本模块 → 不成环。 */
@@ -1087,16 +1088,28 @@ async function scanOnce(now = new Date()) {
 }
 
 let timer = null;
+/* v5.4.0（M2/P1-7）：未配置发件邮箱的告警只在「进入该状态」时打印一次（原来每分钟刷一行） */
+let noSmtpLogged = false;
 /** 启动定时扫描：启动 10 秒后先跑一轮，之后每 60 秒一次 */
 function start() {
   if (timer) return;
   const tick = async () => {
     try {
-      const r = await scanOnce();
+      /* v5.5.0（M3/P2-4）：先抢调度租约锁（多实例下只有一个进程真正扫描/推送） */
+      const locked = await locks.withLock('remind-scan', 55 * 1000, () => scanOnce());
+      if (locked.skipped) return;
+      const r = locked.out;
       if (r.busy) return;                 // 上一轮还没跑完：跳过，绝不并发
       if (r.scan.sent) console.log(`[remind] 已发送 ${r.scan.sent} 封待办提醒（收件人 ${r.scan.recipients} 位）`);
       if (r.scan.errors.length) console.error('[remind] 发送失败：', r.scan.errors.join('；'));
-      if (r.scan.skipped === -2) console.warn('[remind] 未配置发件邮箱或授权码，本轮提醒跳过（请在「家庭设置」里填写并保存）');
+      if (r.scan.skipped === -2) {
+        if (!noSmtpLogged) {
+          noSmtpLogged = true;
+          console.warn('[remind] 未配置发件邮箱或授权码，本轮提醒跳过（请在「家庭设置」里填写并保存）');
+        }
+      } else {
+        noSmtpLogged = false;   /* 恢复可发送后复位：下次再缺配置会再提示一次 */
+      }
       // v4.12.0：记录本提醒与待办提醒同一分钟扫描（各自独立判定，互不影响）
       const rr = r.record;
       if (rr.sent) console.log(`[remind] 已发送 ${rr.sent} 条记录本提醒`);

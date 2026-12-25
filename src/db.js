@@ -890,159 +890,277 @@ try {
 
 /* ── 全量备份 / 恢复（含图片，用于 App 内一键备份与跨机器迁移）─ */
 
+/**
+ * 备份 / 恢复涉及的业务表（有序：父表在前）。
+ * schema_migrations（本机升级履历）、backup_runs（本机备份记录）与各类运行态表不进备份。
+ */
+const BACKUP_TABLES = [
+  ['users', 'id'],
+  ['todos', 'id'],
+  ['posts', 'id'],
+  ['comments', 'id'],
+  ['records', 'id'],
+  ['post_contribs', 'id'],
+  ['seen_marks', 'user_id, kind'],
+  ['user_prefs', 'user_id, key'],
+  ['bills', 'id'],
+  ['bill_categories', 'kind, sort, id'],
+  ['bill_budgets', 'category'],
+  ['bill_chat', 'id'],
+  ['ocr_usage', 'month'],
+  ['ai_logs', 'id'],
+  ['todo_done_marks', 'todo_id, occ_date'],
+  ['post_likes', 'id'],
+];
+
+/** 恢复时整表清空、但备份里不带的数据（运行态 / 留痕类，留着会错挂到新数据上） */
+const RESTORE_CLEAR_EXTRA = ['todo_nag_logs', 'sessions'];
+
 function listUploads() {
   if (!fs.existsSync(config.uploadDir)) return [];
   return fs
     .readdirSync(config.uploadDir)
-    .filter((f) => fs.statSync(path.join(config.uploadDir, f)).isFile());
+    .filter((f) => {
+      try { return fs.statSync(path.join(config.uploadDir, f)).isFile(); } catch { return false; }
+    });
 }
 
-/** 导出全部数据为纯 JSON（图片以 base64 内联，单文件即可完整迁移） */
+/** 业务表快照（纯数据，不含 uploads）。落盘备份与旧 JSON 导出共用这一份口径。 */
+function exportTables() {
+  const out = {};
+  for (const [table, order] of BACKUP_TABLES) {
+    try {
+      out[table] = db.all('SELECT * FROM ' + table + ' ORDER BY ' + order);
+    } catch (err) {
+      // 极老库里可能还没有某张新表：给空数组，不让整次导出失败
+      out[table] = [];
+    }
+  }
+  return out;
+}
+
+/** 导出全部数据为纯 JSON（图片以 base64 内联，单文件即可完整迁移；仅适合小数据量） */
 function exportAll() {
-  const payload = {
+  return {
     format: 'family-hub-backup',
     version: 1,
     exportedAt: new Date().toISOString(),
-    tables: {
-      users: db.all('SELECT * FROM users ORDER BY id'),
-      todos: db.all('SELECT * FROM todos ORDER BY id'),
-      posts: db.all('SELECT * FROM posts ORDER BY id'),
-      comments: db.all('SELECT * FROM comments ORDER BY id'),
-      records: db.all('SELECT * FROM records ORDER BY id'),
-      // v1.9.0：动态共创与版块已读标记。旧备份文件里没有这两张表 → 见 importAll 的兜底。
-      post_contribs: db.all('SELECT * FROM post_contribs ORDER BY id'),
-      seen_marks: db.all('SELECT * FROM seen_marks ORDER BY user_id, kind'),
-      // v2.0.0：个人通知偏好 + 家庭记账（同样是新增表，旧备份里没有 → importAll 会跳过）
-      user_prefs: db.all('SELECT * FROM user_prefs ORDER BY user_id, key'),
-      bills: db.all('SELECT * FROM bills ORDER BY id'),
-      bill_categories: db.all('SELECT * FROM bill_categories ORDER BY kind, sort, id'),
-      bill_budgets: db.all('SELECT * FROM bill_budgets ORDER BY category'),
-      bill_chat: db.all('SELECT * FROM bill_chat ORDER BY id'),
-      ocr_usage: db.all('SELECT * FROM ocr_usage ORDER BY month'),
-      ai_logs: db.all('SELECT * FROM ai_logs ORDER BY id'),
-      /* v4.21.0：重复事项「哪一天完成过」。这是用户数据（决定第二天要不要复活），
-         备份里带上才叫完整；旧备份没有这张表 → importAll 跳过，不影响恢复。 */
-      todo_done_marks: db.all('SELECT * FROM todo_done_marks ORDER BY todo_id, occ_date'),
-    },
+    tables: exportTables(),
     uploads: listUploads().map((name) => ({
       name,
       base64: fs.readFileSync(path.join(config.uploadDir, name)).toString('base64'),
     })),
   };
-  return payload;
+}
+
+/* ── uploads 的「临时目录 → 原子替换」─────────────────────────
+   ★ 为什么不再「先清空现有文件再逐个写回」：写到一半失败（磁盘满 / 进程被杀）
+     会把原来的图片清光、只留下一半，属于不可恢复的数据事故。
+     现在先全部写进 uploads.restore-tmp，全部成功后再 rename 替换；
+     任何一步失败都保留原目录并清理临时目录。 */
+function uploadsTmpDir() {
+  return path.join(path.dirname(config.uploadDir), path.basename(config.uploadDir) + '.restore-tmp');
+}
+
+function cleanDir(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 清理失败不影响主流程 */ }
+}
+
+/** 把上传文件集合写进临时目录并返回其路径；失败时清理半成品并抛出 */
+function prepareUploadsTmp(opts) {
+  const o = opts || {};
+  const tmp = uploadsTmpDir();
+  cleanDir(tmp);
+  fs.mkdirSync(tmp, { recursive: true });
+  try {
+    if (o.fromDir) {
+      const names = fs.readdirSync(o.fromDir).filter((f) => {
+        try { return fs.statSync(path.join(o.fromDir, f)).isFile(); } catch { return false; }
+      }).sort();
+      for (const name of names) {
+        if (!/^[A-Za-z0-9._-]+$/.test(name)) continue; // 防目录穿越 / 脏文件名
+        fs.copyFileSync(path.join(o.fromDir, name), path.join(tmp, name));
+      }
+    } else if (Array.isArray(o.fromBase64)) {
+      for (const f of o.fromBase64) {
+        if (!f || typeof f.name !== 'string' || typeof f.base64 !== 'string') continue;
+        const safe = path.basename(f.name);
+        if (!/^[A-Za-z0-9._-]+$/.test(safe)) continue; // 防目录穿越
+        fs.writeFileSync(path.join(tmp, safe), Buffer.from(f.base64, 'base64'));
+      }
+    }
+    return tmp;
+  } catch (err) {
+    cleanDir(tmp);
+    throw err;
+  }
+}
+
+/** 全部写成功后才替换 uploads 目录；替换失败回滚原目录并清理临时目录 */
+function swapUploadsDir(tmp) {
+  const target = config.uploadDir;
+  const parent = path.dirname(target);
+  const old = path.join(parent, path.basename(target) + '.restore-old-' + process.pid + '-' + Date.now());
+  let moved = false;
+  try {
+    fs.mkdirSync(parent, { recursive: true });
+    if (fs.existsSync(target)) {
+      fs.renameSync(target, old);
+      moved = true;
+    }
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      if (moved && !fs.existsSync(target)) fs.renameSync(old, target);
+    } catch { /* 回滚尽力而为 */ }
+    cleanDir(tmp);
+    throw err;
+  }
+  if (moved) cleanDir(old);
+}
+
+/**
+ * 逐行按「备份行里实际出现过的列 ∩ 当前表真实存在的列」插入。
+ * ★ 为什么要按行动态决定列：手写列清单是 B-01 的根因 —— todos 41 列只恢复了 20 列。
+ *   旧备份缺的列 / 新备份里当前库没有的列，都跳过不报错；空值交给 overrides 或列默认值。
+ */
+function insertRowsSmart(table, rows, overrides) {
+  if (!Array.isArray(rows) || !rows.length) return;
+  const info = engine.all('PRAGMA table_info(' + table + ')', []);
+  const byName = new Map(info.map((r) => [r.name, r]));
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const cols = [];
+    const vals = [];
+    for (const key of Object.keys(row)) {
+      const col = byName.get(key);
+      if (!col) continue; // 当前表没有这一列 → 跳过（老备份 / 新版本备份的兼容点）
+      let v = row[key];
+      if (v == null) {
+        if (!col.notnull) {
+          // 可空列：原样写回 NULL —— 不能拿 COLUMN_DEFAULTS 把 NULL 改成 ''，否则逐列对拍不为 0
+          cols.push('"' + key.replace(/"/g, '""') + '"');
+          vals.push(null);
+          continue;
+        }
+        if (overrides && overrides[key] !== undefined) v = overrides[key];
+        else if (col.dflt_value != null) continue;          // NOT NULL 且有列默认值 → 省略，让 DEFAULT 生效
+        else if (COLUMN_DEFAULTS[key] !== undefined) v = COLUMN_DEFAULTS[key];
+        else v = '';                                        // NOT NULL 无默认（如 title / username）→ 交给约束裁决
+      }
+      cols.push('"' + key.replace(/"/g, '""') + '"');
+      vals.push(v);
+    }
+    if (!cols.length) continue;
+    const sql = 'INSERT INTO ' + table + ' (' + cols.join(',') + ') VALUES (' + cols.map(() => '?').join(',') + ')';
+    db.run(sql, vals);
+  }
+}
+
+/**
+ * 用一组表数据恢复整库（事务内整体替换，抛错自动回滚）。
+ * opts.uploadsDir        —— 从备份目录的 uploads/ 拷贝（新通道）
+ * opts.uploads           —— 旧 JSON 备份里的 base64 数组
+ * 两者都不传              —— 不动 uploads
+ */
+function importTables(tables, opts) {
+  if (!tables || typeof tables !== 'object') throw new Error('备份文件格式不正确');
+  const t = tables;
+  const o = opts || {};
+
+  /* 先准备 uploads 临时目录（还在原目录之外，不动线上文件）；失败直接抛出，数据库也未动 */
+  let tmp = null;
+  if (o.uploadsDir) tmp = prepareUploadsTmp({ fromDir: o.uploadsDir });
+  else if (Array.isArray(o.uploads)) tmp = prepareUploadsTmp({ fromBase64: o.uploads });
+
+  try {
+    /* ★ v4.20.0（审查 W-1）：PRAGMA foreign_keys 在事务内是 no-op，必须放在事务外。 */
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.tx(() => {
+        db.exec('DELETE FROM post_likes');
+        db.exec('DELETE FROM comments');
+        db.exec('DELETE FROM post_contribs');
+        db.exec('DELETE FROM posts');
+        // v4.21.0：完成标记指向 todos，必须比 todos 先清（外键已关，但顺序保持可读）
+        db.exec('DELETE FROM todo_done_marks');
+        for (const extra of RESTORE_CLEAR_EXTRA) db.exec('DELETE FROM ' + extra);
+        db.exec('DELETE FROM todos');
+        db.exec('DELETE FROM records');
+        db.exec('DELETE FROM seen_marks');
+        // v2.0.0：账单类表都指向 users，必须比 users 先清
+        db.exec('DELETE FROM bill_chat');
+        db.exec('DELETE FROM bills');
+        db.exec('DELETE FROM bill_budgets');
+        db.exec('DELETE FROM bill_categories');
+        db.exec('DELETE FROM ocr_usage');
+        db.exec('DELETE FROM ai_logs');
+        db.exec('DELETE FROM user_prefs');
+        db.exec('DELETE FROM users');
+
+        /* overrides：少数列在两张表里同名但默认值不同（records.remind 默认 0，todos.remind 默认 1），
+           全局 COLUMN_DEFAULTS 只能给一个值，所以按表覆盖。 */
+        const overridesOf = { records: { remind: 0 } };
+        for (const [table] of BACKUP_TABLES) {
+          insertRowsSmart(table, t[table], overridesOf[table]);
+          if (table === 'users') {
+            /* v4.28.3：老备份里的 push_channel 可能还是 'auto' / 'both'，
+               恢复后当场落成「首选 wecom + 兜底 mail」——否则界面会显示一个不存在的模式名。 */
+            engine.run("UPDATE users SET push_fallback = 'mail' WHERE push_channel IN ('auto','both') AND push_fallback = ''", []);
+            engine.run("UPDATE users SET push_channel = 'wecom' WHERE push_channel IN ('auto','both')", []);
+          }
+        }
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+  } catch (err) {
+    if (tmp) cleanDir(tmp);
+    throw err;
+  }
+
+  if (tmp) swapUploadsDir(tmp);
+
+  const countOf = (table) => (Array.isArray(t[table]) ? t[table].length : 0);
+  let uploadCount = 0;
+  if (Array.isArray(o.uploads)) uploadCount = o.uploads.length;
+  else if (o.uploadsDir) uploadCount = listUploadsTmpCount(o.uploadsDir);
+  return {
+    users: countOf('users'),
+    todos: countOf('todos'),
+    posts: countOf('posts'),
+    comments: countOf('comments'),
+    records: countOf('records'),
+    post_contribs: countOf('post_contribs'),
+    bills: countOf('bills'),
+    bill_chat: countOf('bill_chat'),
+    uploads: uploadCount,
+  };
+}
+
+function listUploadsTmpCount(dir) {
+  try {
+    return fs.readdirSync(dir).filter((f) => {
+      try { return fs.statSync(path.join(dir, f)).isFile(); } catch { return false; }
+    }).length;
+  } catch { return 0; }
 }
 
 /**
  * 从 exportAll() 的产物恢复。整体替换，不可撤销。
  * 恢复后所有会话失效，需要重新登录。
  */
-function importAll(payload) {
+function importAll(payload, opts) {
   if (!payload || payload.format !== 'family-hub-backup' || typeof payload.tables !== 'object') {
     throw new Error('备份文件格式不正确');
   }
-  const t = payload.tables;
-
-  /* ★ v4.20.0（审查 W-1）：`PRAGMA foreign_keys` 在**事务内是 no-op** ——
-     SQLite 官方规定 BEGIN 与 COMMIT 之间这条不生效。原来它写在 db.tx() 里面，
-     等于「注释说导入时会关外键、实际从没关过」：备份里一旦有孤儿 user_id，
-     整个导入会整单回滚，而这段代码看起来明明「已经处理过」。
-     现在移到事务**外面**，并用 try/finally 保证无论成功失败都恢复外键约束。 */
-  db.exec('PRAGMA foreign_keys = OFF');
-  try {
-    db.tx(() => {
-      db.exec('DELETE FROM comments');
-      db.exec('DELETE FROM post_contribs');
-      db.exec('DELETE FROM posts');
-      // v4.21.0：完成标记指向 todos，必须比 todos 先清（外键已关，但顺序保持可读）
-      db.exec('DELETE FROM todo_done_marks');
-      db.exec('DELETE FROM todos');
-      db.exec('DELETE FROM records');
-      db.exec('DELETE FROM seen_marks');
-      // v2.0.0：账单类表都指向 users，必须比 users 先清
-      db.exec('DELETE FROM bill_chat');
-      db.exec('DELETE FROM bills');
-      db.exec('DELETE FROM bill_budgets');
-      db.exec('DELETE FROM bill_categories');
-      db.exec('DELETE FROM ocr_usage');
-      db.exec('DELETE FROM ai_logs');
-      db.exec('DELETE FROM user_prefs');
-      db.exec('DELETE FROM users');
-      db.exec('DELETE FROM sessions');
-
-      /* overrides：少数列在两张表里同名但默认值不同（records.remind 默认 0，todos.remind 默认 1），
-         全局 COLUMN_DEFAULTS 只能给一个值，所以按表覆盖。 */
-      const insertRows = (table, cols, rows, overrides) => {
-        if (!Array.isArray(rows) || !rows.length) return;
-        const sql = `INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`;
-        for (const row of rows) {
-          db.run(sql, cols.map((c) => {
-            const v = row[c];
-            if (v != null) return v;
-            if (overrides && overrides[c] !== undefined) return overrides[c];
-            return COLUMN_DEFAULTS[c] !== undefined ? COLUMN_DEFAULTS[c] : null;
-          }));
-        }
-      };
-
-      insertRows('users', ['id', 'username', 'display_name', 'password_hash', 'is_admin',
-        'record_lock_enabled', 'record_lock_hash', 'notify_email', 'avatar', 'created_at',
-        'deleted', 'push_channel', 'push_fallback', 'theme'], t.users);
-      /* v4.28.3：老备份里的 push_channel 可能还是 'auto' / 'both'，
-         恢复后当场落成「首选 wecom + 兜底 mail」——否则界面会显示一个不存在的模式名。 */
-      engine.run("UPDATE users SET push_fallback = 'mail' WHERE push_channel IN ('auto','both') AND push_fallback = ''", []);
-      engine.run("UPDATE users SET push_channel = 'wecom' WHERE push_channel IN ('auto','both')", []);
-      insertRows('todos', ['id', 'user_id', 'owner_name', 'title', 'note', 'todo_date', 'start_time', 'end_time',
-        'location', 'participants', 'priority', 'repeat', 'done', 'remind', 'reminded_at', 'remind_key',
-        'visibility', 'visible_to', 'created_at', 'updated_at'], t.todos);
-      insertRows('posts', ['id', 'user_id', 'owner_name', 'content', 'images', 'videos', 'tags', 'visibility', 'visible_to', 'created_at', 'updated_at'], t.posts);
-      // v4.21.0：旧备份里没有 todo_done_marks → 空数组直接返回，不报错
-      insertRows('todo_done_marks', ['todo_id', 'occ_date', 'user_id', 'done_at'], t.todo_done_marks);
-      insertRows('comments', ['id', 'post_id', 'user_id', 'owner_name', 'content', 'created_at'], t.comments);
-      insertRows('records', ['id', 'user_id', 'owner_name', 'title', 'content', 'category', 'tags', 'images',
-        'attachments', 'pinned', 'archived', 'visibility', 'visible_to', 'created_at', 'updated_at',
-        'content_json', 'remind', 'remind_time', 'remind_advance_days', 'remind_channel', 'remind_at', 'reminded_at'],
-        t.records, { remind: 0 });
-      // v1.9.0：旧备份文件里没有这两张表 → insertRows 对空数组直接返回，不会报错
-      insertRows('post_contribs', ['id', 'post_id', 'user_id', 'owner_name', 'content', 'images', 'videos', 'created_at'], t.post_contribs);
-      insertRows('seen_marks', ['user_id', 'kind', 'seen_at'], t.seen_marks);
-      // v2.0.0：个人偏好与记账。同样是「旧备份里没有就跳过」。
-      insertRows('user_prefs', ['user_id', 'key', 'value'], t.user_prefs);
-      insertRows('bills', ['id', 'user_id', 'owner_name', 'kind', 'amount_cents', 'category', 'note',
-        'platform', 'source', 'raw', 'spent_on', 'created_at', 'updated_at'], t.bills);
-      insertRows('bill_categories', ['id', 'kind', 'name', 'sort'], t.bill_categories);
-      insertRows('bill_budgets', ['category', 'amount_cents'], t.bill_budgets);
-      insertRows('bill_chat', ['id', 'user_id', 'role', 'text', 'bill_id', 'created_at'], t.bill_chat);
-      insertRows('ocr_usage', ['month', 'used'], t.ocr_usage);
-      // v4.0.0：AI 调用日志。旧备份里没有 → insertRows 对空数组直接返回。
-      insertRows('ai_logs', ['id', 'created_at', 'user_id', 'action', 'model', 'images',
-        'prompt_tokens', 'completion_tokens', 'total_tokens', 'ok', 'error', 'duration_ms'], t.ai_logs);
-    });
-  } finally {
-    db.exec('PRAGMA foreign_keys = ON');
-  }
-
-  // 图片先清空再写回，避免残留孤儿文件
-  if (Array.isArray(payload.uploads)) {
-    for (const f of listUploads()) fs.rmSync(path.join(config.uploadDir, f), { force: true });
-    for (const f of payload.uploads) {
-      if (!f || typeof f.name !== 'string' || typeof f.base64 !== 'string') continue;
-      const safe = path.basename(f.name);
-      if (!/^[A-Za-z0-9._-]+$/.test(safe)) continue; // 防目录穿越
-      fs.writeFileSync(path.join(config.uploadDir, safe), Buffer.from(f.base64, 'base64'));
-    }
-  }
-
-  return {
-    users: (t.users || []).length,
-    todos: (t.todos || []).length,
-    posts: (t.posts || []).length,
-    comments: (t.comments || []).length,
-    records: (t.records || []).length,
-    post_contribs: (t.post_contribs || []).length,
-    bills: (t.bills || []).length,
-    bill_chat: (t.bill_chat || []).length,
-    uploads: (payload.uploads || []).length,
-  };
+  return importTables(payload.tables, {
+    uploads: payload.uploads,
+    uploadsDir: opts && opts.uploadsDir,
+  });
 }
 
-module.exports = { db, exportAll, importAll, initSchema, getRepeatRule, UPLOAD_DIR: config.uploadDir };
+module.exports = {
+  db, exportAll, exportTables, importAll, importTables, BACKUP_TABLES, listUploads,
+  initSchema, getRepeatRule, UPLOAD_DIR: config.uploadDir,
+};

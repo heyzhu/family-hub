@@ -20,6 +20,9 @@ const crypto = require('node:crypto');   // v5.2.2：分片上传会话编号
 const { once } = require('node:events');   // v4.21.0（W-2）：分块写盘时等 drain
 const config = require('./config');
 const { db, exportAll, importAll, getRepeatRule } = require('./db');
+const backupStore = require('./backup'); // v5.3.0（M1/P0-2 + P0-6）：落盘备份 / 每日热备 / 流式恢复
+const mediafiles = require('./mediafiles'); // v5.4.0（M2/P1-5）：媒体归属映射与访问鉴权
+const audit = require('./audit'); // v5.5.0（M3/P2-4）：审计日志
 const auth = require('./auth');
 const reminders = require('./reminders');
 const notify = require('./notify');
@@ -923,6 +926,9 @@ const todos = {
     const now = new Date().toISOString();
     const totalRow = db.get(`SELECT COUNT(*) AS n FROM todos WHERE ${VISIBLE}`, visArgs(me));
     const total = Number((totalRow && totalRow.n) || 0);
+    /* v5.4.0（M2/P1-4）：非增量模式支持 limit / offset 分页（默认仍一次 2000 条，兼容旧客户端） */
+    const lim = Math.min(Math.max(Math.round(Number(o.limit)) || TODO_LIST_LIMIT, 1), TODO_LIST_LIMIT);
+    const off = Math.max(Math.round(Number(o.offset)) || 0, 0);
     const rows = since
       ? db.all(
         `SELECT * FROM todos WHERE ${VISIBLE} AND updated_at >= ?
@@ -931,14 +937,16 @@ const todos = {
       )
       : db.all(
         `SELECT * FROM todos WHERE ${VISIBLE}
-          ORDER BY (todo_date IS NULL) ASC, todo_date ASC, start_time ASC, id ASC LIMIT ${TODO_LIST_LIMIT}`,
-        visArgs(me),
+          ORDER BY (todo_date IS NULL) ASC, todo_date ASC, start_time ASC, id ASC LIMIT ? OFFSET ?`,
+        [...visArgs(me), lim, off],
       );
     const out = {
       todos: rows.map((r) => shapeTodo(r, me, ctx)),
       total,
-      truncated: total > rows.length,
-      limit: TODO_LIST_LIMIT,
+      truncated: since ? total > rows.length : total > off + rows.length,
+      limit: lim,
+      offset: since ? 0 : off,
+      hasMore: since ? false : total > off + rows.length,
       /* 下一次增量用的游标；老客户端读到多余字段不受影响 */
       now,
     };
@@ -1395,22 +1403,36 @@ const posts = {
    * @param {string} [q] 关键词：匹配正文 / 标签 / 作者昵称（动态搜索）
    * 先按可见性过滤，再叠加关键词 —— 顺序不能反，否则会搜到别人的私密内容。
    */
-  list(me, limit = 100, q = '') {
+  listPageRows(me, limit = 100, q = '', before = '') {
     const n = Math.min(Math.max(Number(limit) || 100, 1), 300);
     const where = [VISIBLE];
     const params = visArgs(me);
     const kw = String(q || '').trim().slice(0, 50);
     if (kw) {
-      where.push('(content LIKE ? OR tags LIKE ? OR owner_name LIKE ?)');
+      /* v5.4.0（M2/P1-4）：搜索范围与前端本地过滤一致 —— 正文 / 标签 / 发布人 / 评论 / 共创 */
+      where.push('(content LIKE ? OR tags LIKE ? OR owner_name LIKE ?'
+        + ' OR EXISTS (SELECT 1 FROM comments c WHERE c.post_id = posts.id AND c.content LIKE ?)'
+        + ' OR EXISTS (SELECT 1 FROM post_contribs pc WHERE pc.post_id = posts.id AND pc.content LIKE ?))');
       const like = `%${kw}%`;
-      params.push(like, like, like);
+      params.push(like, like, like, like, like);
+    }
+    /* v5.4.0（M2/P1-4）：游标分页 —— before=<id> 取该条的 (created_at,id) 作复合游标（同一毫秒多条也稳定） */
+    const beforeId = Number(before) || 0;
+    if (beforeId > 0) {
+      const br = db.get(`SELECT id, created_at FROM posts WHERE id = ? AND ${VISIBLE}`, [beforeId, ...visArgs(me)]);
+      if (br) {
+        where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        params.push(br.created_at, br.created_at, br.id);
+      }
     }
     const rows = db.all(
       `SELECT * FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ?`,
-      [...params, n],
+      [...params, n + 1],
     );
-    const list = rows.map((r) => shapePost(r, me));
-    if (!list.length) return list;
+    const hasMore = rows.length > n;
+    const pageRows = hasMore ? rows.slice(0, n) : rows;
+    const list = pageRows.map((r) => shapePost(r, me));
+    if (!list.length) return { posts: [], hasMore: false, nextBefore: null };
 
     // 评论一次取回后按 post_id 归并，避免 N+1
     // 注意：comments 表本身没有 visibility 列，其可见性完全由所属动态决定——
@@ -1464,7 +1486,38 @@ const posts = {
       const target = byPost.get(c.post_id);
       if (target) target.contributions.push(shapeContrib(c, me));
     }
-    return list;
+    return { posts: list, hasMore, nextBefore: hasMore ? list[list.length - 1].id : null };
+  },
+
+  /** 兼容旧调用：只要数组 */
+  list(me, limit = 100, q = '') {
+    return posts.listPageRows(me, limit, q, '').posts;
+  },
+
+  /**
+   * v5.4.0（M2/P1-4）：分页 / 搜索 / 增量。
+   *   before=<id>  游标（该条 created_at + id 的复合游标），q 搜索可一起分页
+   *   since=<iso>  增量：无变化 → { posts: [], upToDate: true, changed: 0 }（响应 < 1KB，不拉整页）
+   */
+  page(me, opts) {
+    const o = opts || {};
+    const now = nowIso();
+    const limit = Math.min(Math.max(Number(o.limit) || 100, 1), 300);
+    const q = String(o.q || '').trim().slice(0, 50);
+    const before = Number(o.before) || 0;
+    const since = String(o.since || '');
+    if (since && /^\d{4}-\d{2}-\d{2}T[\d:.]*Z?$/.test(since)) {
+      const row = db.get(
+        `SELECT COUNT(*) AS n FROM posts WHERE ${VISIBLE} AND updated_at >= ?`,
+        [...visArgs(me), since],
+      );
+      const changed = Number((row && row.n) || 0);
+      if (!changed) return { posts: [], upToDate: true, changed: 0, now };
+      const p = posts.listPageRows(me, limit, q, before);
+      return { posts: p.posts, hasMore: p.hasMore, nextBefore: p.nextBefore, upToDate: false, changed, now };
+    }
+    const p = posts.listPageRows(me, limit, q, before);
+    return { posts: p.posts, hasMore: p.hasMore, nextBefore: p.nextBefore, now };
   },
 
   create(me, b) {
@@ -1487,6 +1540,8 @@ const posts = {
         JSON.stringify(videoCovers), JSON.stringify(tags), visibility, visibleTo, nowIso(), nowIso()],
     );
     const post = shapePost(db.get('SELECT * FROM posts WHERE id = ?', [res.lastInsertRowid]), me);
+    /* v5.4.0（M2/P1-5）：把图片 / 视频 / 封面归属到这条动态（可见性实时读 posts 行） */
+    mediafiles.assignContent('post', post.id, me.id, { images, videos, videoCovers });
     notify.changed({
       actor: me, kind: 'post', action: 'create', visibility, visibleTo, id: post.id,
       title: content || postSummary(post), detail: postDetail(post),
@@ -1529,6 +1584,7 @@ const posts = {
       nowIso(), id,
     ]);
     const post = shapePost(db.get('SELECT * FROM posts WHERE id = ?', [id]), me);
+    mediafiles.assignContent('post', post.id, row.user_id, { images, videos, videoCovers });
     notify.changed({
       actor: me, kind: 'post', action: 'update', visibility: post.visibility, visibleTo: nextVisTo, id: post.id,
       title: post.content || postSummary(post), detail: postDetail(post),
@@ -1696,6 +1752,7 @@ const contribs = {
     // 首页排序与红点提示都依赖它，不更新的话家人根本注意不到有人补充了内容。
     db.run('UPDATE posts SET updated_at = ? WHERE id = ?', [nowIso(), postId]);
     const contrib = shapeContrib(db.get('SELECT * FROM post_contribs WHERE id = ?', [res.lastInsertRowid]), me);
+    mediafiles.assignContent('contrib', postId, post.user_id, { images, videos, videoCovers });
     notify.changed({
       actor: me, kind: 'post', action: 'update', visibility: post.visibility, visibleTo: post.visible_to, id: postId,
       title: post.content || '（动态）', detail: content || '（补充了图片 / 视频）',
@@ -1741,6 +1798,7 @@ const contribs = {
     );
     db.run('UPDATE posts SET updated_at = ? WHERE id = ?', [nowIso(), post.id]);
     const out = shapeContrib(db.get('SELECT * FROM post_contribs WHERE id = ?', [id]), me);
+    mediafiles.assignContent('contrib', post.id, post.user_id, { images, videos, videoCovers });
     notify.changed({
       actor: me, kind: 'post', action: 'update', visibility: post.visibility, visibleTo: post.visible_to, id: post.id,
       title: post.content || '（动态）', detail: content || '（修改了补充的图片 / 视频）',
@@ -1844,7 +1902,7 @@ function recordRemindPatch(b, row) {
 }
 
 const records = {
-  list(me, query = {}, recordsKey) {
+  listRows(me, query = {}, recordsKey) {
     guardRecords(me, recordsKey);
     const where = [VISIBLE];
     const params = visArgs(me);
@@ -1866,12 +1924,27 @@ const records = {
       const like = `%${String(query.q).slice(0, 50)}%`;
       params.push(like, like, like, like);
     }
+    /* v5.4.0（M2/P1-4）：limit / offset 分页（默认 1000，取 limit+1 判断 hasMore） */
+    const lim = Math.min(Math.max(Math.round(Number(query.limit)) || 1000, 1), 1000);
+    const off = Math.max(Math.round(Number(query.offset)) || 0, 0);
     const rows = db.all(
       `SELECT * FROM records WHERE ${where.join(' AND ')}
-        ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT 1000`,
-      params,
+        ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [...params, lim + 1, off],
     );
-    return rows.map((r) => shapeRecord(r, me));
+    const hasMore = rows.length > lim;
+    const pageRows = hasMore ? rows.slice(0, lim) : rows;
+    return { records: pageRows.map((r) => shapeRecord(r, me)), hasMore, limit: lim, offset: off };
+  },
+
+  /** 兼容旧调用：只要数组 */
+  list(me, query = {}, recordsKey) {
+    return records.listRows(me, query, recordsKey).records;
+  },
+
+  /** v5.4.0（M2/P1-4）：带 hasMore 的分页结果 */
+  page(me, query = {}, recordsKey) {
+    return records.listRows(me, query, recordsKey);
   },
 
   create(me, b, recordsKey) {
@@ -1905,6 +1978,8 @@ const records = {
       ],
     );
     const record = shapeRecord(db.get('SELECT * FROM records WHERE id = ?', [res.lastInsertRowid]), me);
+    /* v5.4.0（M2/P1-5）：记录图片与附件归属到这条记录（记录本锁已开时访问要带 rk / x-records-key） */
+    mediafiles.assignContent('record', record.id, me.id, { images: record.images, attachments: record.attachments });
     // 记录本内容往往涉及隐私，但「全家共享」的那部分本来就是给家人看的；
     // 邮件正文里只放标题，不放正文。
     notify.changed({ actor: me, kind: 'record', action: 'create', visibility, visibleTo, id: record.id, title: record.title, detail: '' });
@@ -1957,6 +2032,7 @@ const records = {
       ],
     );
     const record = shapeRecord(db.get('SELECT * FROM records WHERE id = ?', [id]), me);
+    mediafiles.assignContent('record', record.id, row.user_id, { images: record.images, attachments: record.attachments });
     // 只「归档/取消归档/置顶」不算内容变更，不打扰家人（与待办勾选完成同理）
     const CONTENT_FIELDS = ['title', 'content', 'category', 'images', 'attachments', 'visibility', 'visibleTo'];
     if (CONTENT_FIELDS.some((k) => b[k] != null)) {
@@ -2120,7 +2196,21 @@ async function uploadImage(me, b) {
 
   const name = newStoredName(ext);
   await fs.promises.writeFile(path.join(config.uploadDir, name), buf);
-  return { path: `/api/media/${name}`, size: buf.length };
+  /* v5.4.0（M2/P1-3）：随原图一起上传的 480px 缩略图（JPEG）→ <id>.thumb.jpg。
+     只收 JPEG 魔数且 ≤ 1MB；不合法 / 失败都不影响原图上传（列表会回退到原图）。 */
+  let thumb = '';
+  if (b.thumbDataUrl) {
+    try {
+      const tb = decodeDataUrl(b.thumbDataUrl).buf;
+      if (sniffImageType(tb) === 'jpg' && tb.length <= Math.min(config.imageMaxMb * 1024 * 1024, 1024 * 1024)) {
+        const tname = name.slice(0, name.length - ext.length - 1) + '.thumb.jpg';
+        await fs.promises.writeFile(path.join(config.uploadDir, tname), tb);
+        thumb = `/api/media/${tname}`;
+      }
+    } catch { thumb = ''; }
+  }
+  mediafiles.put(name, me.id, 'upload', 0);
+  return { path: `/api/media/${name}`, size: buf.length, ...(thumb ? { thumb } : {}) };
 }
 
 /* —— 记录本附件 ——
@@ -2181,6 +2271,7 @@ async function uploadFile(me, b) {
       cover = (await uploadImage(me, { dataUrl: b.cover })).path;
     } catch { cover = ''; }   // 封面失败不影响附件本身
   }
+  mediafiles.put(stored, me.id, 'upload', 0);
   return {
     name: original,
     path: `/api/file/${stored}`,
@@ -2237,6 +2328,7 @@ async function uploadVideo(me, b) {
   if (size > limit) throw tooBig('这段视频', size, config.videoMaxMb);
   const name = newStoredName(kind);
   await writeB64ToFile(b64, path.join(config.uploadDir, name));
+  mediafiles.put(name, me.id, 'upload', 0);
   const out = { path: `/api/media/${name}`, size };
 
   /* v4.6.0 需求 4：顺手把首帧封面落成 `<视频同名>.cover.jpg`。
@@ -2246,7 +2338,10 @@ async function uploadVideo(me, b) {
        全都能拿到封面 —— 这正是「移动端仍然是一排黑框」的最后一块拼图。
      ★ 封面失败绝不影响视频：视频已经落盘，这里只是「有没有多一张图」的区别。 */
   const cover = await saveVideoCover(name, b.cover);
-  if (cover) out.cover = cover;
+  if (cover) {
+    mediafiles.put(String(cover).slice('/api/media/'.length), me.id, 'upload', 0);
+    out.cover = cover;
+  }
   return out;
 }
 
@@ -2341,7 +2436,9 @@ async function videoChunkFinish(me, b) {
   }
   const name = newStoredName(kind);
   await fs.promises.rename(merged, path.join(config.uploadDir, name));
+  mediafiles.put(name, me.id, 'upload', 0);
   const cover = await saveVideoCover(name, b.cover);
+  if (cover) mediafiles.put(String(cover).slice('/api/media/'.length), me.id, 'upload', 0);
   await fs.promises.rm(s.dir, { recursive: true, force: true });
   videoChunkSessions.delete(s.id);
   return { path: `/api/media/${name}`, size: total, ...(cover ? { cover } : {}) };
@@ -2602,6 +2699,8 @@ function getSettings() {
     /* v4.15.0 需求 8：防轰炸阈值（一分钟最多几封）做成可调项，
        位置在「我的 → 消息推送设置 → 内容通知」的弹窗里。 */
     notifyMaxPerMin: rs.notifyMaxPerMin,
+    // v5.3.0（M1/P0-6）：每日自动备份时间（HH:MM，按 tzOffsetMinutes 的墙上时间，默认 03:30）
+    backupTime: backupStore.backupTime(),
     // 待发队列的可观测信息：看不到队列就会变成「设置成功了但什么都没发生」
     notifyQueue: notify.queueInfo(),
     // 上传上限，界面上直接展示，用户不用去猜「为什么这张传不上去」
@@ -2780,6 +2879,12 @@ function saveSettings(b) {
     const n = Math.round(Number(b.tzOffsetMinutes));
     if (!(n >= -720 && n <= 840)) throw fail('时区偏移需在 -720 ~ +840 分钟之间');
     put('tz_offset_minutes', String(n));
+  }
+  /* v5.3.0（M1/P0-6）：每日自动备份时间（settings.backup_time；按 tzOffsetMinutes 墙钟） */
+  if (b.backupTime != null) {
+    const t = String(b.backupTime).trim();
+    if (!TIME_RE.test(t)) throw fail('每日备份时间需为 HH:MM 格式');
+    put('backup_time', t);
   }
   if (b.smtpHost != null) {
     put('smtp_host', String(b.smtpHost).trim().slice(0, 100) || 'smtp.qq.com');
@@ -4002,6 +4107,8 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       siteName: config.siteName,
       familyName: config.siteName,
       allowRegister: config.allowRegister,
+      /* v5.4.0（M2/P1-7）：登录页「X 天内免登录」要按它渲染（非敏感） */
+      sessionTtlHours: config.sessionTtlHours,
       hasUsers: auth.userCount() > 0,
       version: config.version,
       // v4.10.0：视频上传上限后台可配（settings.upload_video_max_mb），动态读取
@@ -4031,6 +4138,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
 
   if (head === 'register' && is('POST')) {
     const user = withPushInfo(await auth.register(body || {}));
+    audit.log(user, 'register', user.username, '', ip);
     return { status: 201, json: { user }, session: { action: 'create', userId: user.id } };
   }
 
@@ -4038,6 +4146,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     /* v4.20.0（审查 S-2）：把来源 IP 一起交给 auth.login，用于「失败 5 次锁 10 分钟」的退避。
        被锁时 auth 抛 429，server.js 会原样透传状态码与文案。 */
     const user = withPushInfo(await auth.login(body || {}, ip));
+    audit.log(user, 'login', user.username, '', ip);
     return { status: 200, json: { user }, session: { action: 'create', userId: user.id } };
   }
 
@@ -4061,10 +4170,170 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     return { status: 200, json: out };
   }
 
+  /* ── v5.5.0（M3/P2-4）：健康检查（公开，只回状态布尔 / 数值 / 时间，不含任何配置明文或个人信息） ──
+     给容器 HEALTHCHECK / 监控探活用：数据库可写、磁盘余量、最近备份、各调度器最近心跳、已配置的推送通道。 */
+  if (head === 'health' && is('GET')) {
+    let dbWritable = false;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      db.exec('ROLLBACK');
+      dbWritable = true;
+    } catch { dbWritable = false; }
+    let diskFreeMb = -1;
+    try {
+      const st = require('node:fs').statfsSync(require('node:path').dirname(config.dbPath));
+      diskFreeMb = Math.floor((Number(st.bavail) * Number(st.bsize)) / 1048576);
+    } catch { diskFreeMb = -1; }
+    /* 各模块的 getStatus() 只摘出状态 / 时间 / 数值字段，避免把路径、邮箱等明细带出去 */
+    const pick = (o) => {
+      const x = o || {};
+      const out = {};
+      for (const k of ['state', 'at', 'lastAt', 'lastRunAt', 'checked', 'sent', 'skipped', 'dropped', 'pending', 'queued']) {
+        const v = x[k];
+        if (v !== undefined && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) out[k] = v;
+      }
+      return out;
+    };
+    let lastBackup = null;
+    const backupInfo = { running: backupStore._isRunning(), lastRunAt: '', lastStatus: '', lastOkAt: '' };
+    try {
+      const bs = backupStore.status();
+      if (bs && bs.lastRun) {
+        backupInfo.lastRunAt = bs.lastRun.startedAt || '';
+        backupInfo.lastStatus = bs.lastRun.status || '';
+      }
+      if (bs && bs.last) {
+        backupInfo.lastOkAt = bs.last.finishedAt || '';
+        lastBackup = { id: bs.last.id, finishedAt: bs.last.finishedAt, integrity: bs.last.integrity, totalBytes: bs.last.totalBytes };
+      }
+    } catch { /* 忽略 */ }
+    let configured = [];
+    try { configured = push.configuredChannels() || []; } catch { configured = []; }
+    return { status: 200, json: {
+      ok: true,
+      version: config.version,
+      time: nowIso(),
+      uptimeSec: Math.round(process.uptime()),
+      db: { writable: dbWritable, kind: db.kind, journalMode: db.journalMode },
+      diskFreeMb,
+      lastBackup,
+      scheduler: {
+        remind: pick(reminders.getStatus()),
+        notify: pick(notify.getStatus()),
+        bills: pick(bills.getStatus()),
+        backup: backupInfo,
+      },
+      push: { configured },
+    } };
+  }
+
   /* ——— 以下全部需要登录 ——— */
 
   if (head === 'logout' && is('POST')) {
     return { status: 200, json: { ok: true }, session: { action: 'destroy' } };
+  }
+
+  /* ── v5.4.0（M2/P1-3）：首屏聚合接口 ─────────────────────────
+     一次返回「进入应用那一刻」需要的全部数据（字段与既有各接口同形）：
+       me / settings（公开部分；管理员为完整设置）/ todos / posts / records / members /
+       prefs / bills（同 /api/bills/bootstrap）/ homeMonth / homeDay / wecom / systemStatus /
+       counts / lastBackup / version。
+     前端 enterApp 只发这一个请求；切到其它页时再由各页的按页刷新（syncNow）补齐。 */
+  if (head === 'bootstrap' && is('GET')) {
+    const rs = reminders.loadRemindSettings();
+    const todayStr = reminders.wallDateKey(new Date(), rs.tzOffsetMinutes);
+    const pub = {
+      siteName: config.siteName, defaultSiteName: config.defaultSiteName, siteNameMax: config.siteNameMax,
+      allowRegister: !!config.allowRegister, sessionTtlHours: config.sessionTtlHours,
+      imageMaxMb: config.imageMaxMb, fileMaxMb: config.fileMaxMb, videoMaxMb: config.videoMaxMb,
+      maxUploadMb: config.imageMaxMb, maxFileMb: config.fileMaxMb,
+      postVideoMax: MAX_POST_VIDEOS, tzOffsetMinutes: rs.tzOffsetMinutes,
+      backupTime: backupStore.backupTime(),
+    };
+
+    let recordsList = [];
+    let recordsLocked = false;
+    try {
+      recordsList = records.list(me, { archived: '' }, recordsKey) || [];
+    } catch (err) {
+      if (err && err.code === 'RECORDS_LOCKED') recordsLocked = true;
+      else throw err;
+    }
+
+    let billBoot = null;
+    try {
+      const monthStart = todayStr.slice(0, 8) + '01';
+      billBoot = {
+        categories: bills.listCategories(),
+        defaults: bills.defaultCategories(),
+        budgets: bills.listBudgets(),
+        quick: bills.getQuickPhrases(me),
+        quota: ocr.usageInfo(),
+        ocrConfigured: ocr.aiReady(),
+        stats: bills.stats(me, { from: monthStart, to: todayStr }),
+        reports: me.is_admin ? billReportsPayload() : null,
+      };
+    } catch (err) {
+      billBoot = null;
+    }
+
+    let homeMonth = null;
+    try { homeMonth = bills.calendar(me, ''); } catch { homeMonth = null; }
+    let homeDayBills = [];
+    try { homeDayBills = bills.list(me, { from: todayStr, to: todayStr, limit: 50 }) || []; } catch { homeDayBills = []; }
+
+    let lastBackup = null;
+    if (me.is_admin) {
+      try {
+        const bst = backupStore.status();
+        if (bst && bst.last) {
+          lastBackup = {
+            id: bst.last.id, finishedAt: bst.last.finishedAt, totalBytes: bst.last.totalBytes,
+            integrity: bst.last.integrity, status: bst.last.status, uploadsFiles: bst.last.uploadsFiles,
+          };
+        }
+      } catch { lastBackup = null; }
+    }
+
+    const todoPage = todos.listPage(me);
+    let postCount = 0;
+    try {
+      postCount = Number((db.get('SELECT COUNT(*) AS n FROM posts WHERE ' + VISIBLE, visArgs(me)) || {}).n) || 0;
+    } catch { postCount = 0; }
+
+    let dbBytes = 0;
+    try { dbBytes = require('node:fs').statSync(db.file).size; } catch { /* 库文件还没落盘时为 0 */ }
+    const sysStatus = {
+      version: config.version,
+      dbKind: db.kind,
+      journalMode: db.journalMode,
+      dbSizeMb: Math.round(dbBytes / 1024 / 1024 * 10) / 10,
+      aiConfigured: ocr.aiReady(),
+      aiEnabled: (ocr.usageInfo() || {}).enabled !== false,
+      serverTime: nowIso(),
+    };
+
+    return { status: 200, json: {
+      version: config.version,
+      now: nowIso(),
+      me: withPushInfo(me),
+      settings: me.is_admin ? getSettings() : pub,
+      publicSettings: pub,
+      todos: todoPage,
+      posts: posts.list(me, '100'),
+      records: recordsList,
+      recordsLocked,
+      hiddenCategories: loadHiddenCategories(),
+      members: auth.listMembers(!!me.is_admin),
+      prefs: { prefs: userprefs.load(me.id), global: notifyGlobalSnapshot() },
+      bills: billBoot,
+      homeMonth,
+      homeDay: { date: todayStr, bills: homeDayBills },
+      wecom: me.is_admin ? wecomStatus() : null,
+      systemStatus: sysStatus,
+      counts: { todos: todoPage.total || 0, posts: postCount, records: recordsList.length },
+      lastBackup,
+    } };
   }
 
   if (head === 'me') {
@@ -4087,6 +4356,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     if (is('POST') && second === 'profile') return { status: 200, json: { user: withPushInfo(auth.updateProfile(me.id, body || {})) } };
     if (is('POST') && second === 'password') {
       await auth.changeOwnPassword(me.id, body || {});
+      audit.log(me, 'password.change', me.username, '', ip);
       return { status: 200, json: { ok: true }, session: { action: 'destroy' } };
     }
     if (is('POST') && second === 'records-lock') {
@@ -4128,10 +4398,20 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       const b = body || {};
       if (b.dataUrl) {
         const up = await uploadImage(me, { dataUrl: b.dataUrl });
+        /* v5.4.0（M2/P1-5）：头像属于「任何登录成员可读」，不随上传者限制 */
+        mediafiles.put(String(up.path).slice('/api/media/'.length), me.id, 'avatar', me.id);
         return { status: 200, json: { user: withPushInfo(auth.setAvatar(me.id, up.path)) } };
       }
+      const avName = mediafiles.nameOf(b.path || '');
+      if (avName) mediafiles.put(avName, me.id, 'avatar', me.id);
       return { status: 200, json: { user: withPushInfo(auth.setAvatar(me.id, b.path || '')) } };
     }
+  }
+
+  /* v5.5.0（M3/P2-4）：审计日志（仅管理员，最近 N 条） */
+  if (head === 'audit' && is('GET')) {
+    if (!me.is_admin) throw fail('只有管理员可以查看审计日志', 403);
+    return { status: 200, json: { logs: audit.list(query.get('limit')) } };
   }
 
   if (head === 'settings') {
@@ -4193,6 +4473,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       //   到了日期也收不到邮件 —— 表现就是「设置了但没生效」。
       const before = reminders.loadRemindSettings().remindAdvanceDays;
       const settings = saveSettings(body || {});
+      audit.log(me, 'settings.save', '', Object.keys(body || {}).join(',').slice(0, 200), ip);
       const rearmed = settings.remindAdvanceDays !== before ? reminders.rearmFutureReminders() : 0;
       return { status: 200, json: { settings, rearmed } };
     }
@@ -4320,26 +4601,37 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     /* v5.0.0：管理员停用成员（软删除，数据全保留）。前端弹二次确认，这里做服务端兜底：
        不能停自己 / 不能停最后一个在用管理员。 */
     if (is('DELETE') && second) {
-      return { status: 200, json: auth.deleteMember(me, idOf(second)) };
+      const out = auth.deleteMember(me, idOf(second));
+      audit.log(me, 'member.disable', idOf(second), '', ip);
+      return { status: 200, json: out };
     }
     /* v5.0.0：管理员重新启用已停用的成员。走 POST（与 reset-password / record-lock 同一风格）。 */
     if (is('POST') && third === 'enable') {
-      return { status: 200, json: { member: auth.enableMember(me, idOf(second)) } };
+      const member = auth.enableMember(me, idOf(second));
+      audit.log(me, 'member.enable', idOf(second), '', ip);
+      return { status: 200, json: { member } };
     }
     if (is('POST') && third === 'reset-password') {
       const target = await auth.adminResetPassword(me, idOf(second), (body || {}).new_password);
+      audit.log(me, 'member.reset_password', idOf(second), '', ip);
       return { status: 200, json: { member: target } };
     }
     // 管理员管理他人的「记录本访问密码」：重置为登录密码 / 直接关闭
     if (is('POST') && third === 'record-lock') {
       const target = auth.adminSetRecordLock(me, idOf(second), (body || {}).action);
+      audit.log(me, 'member.record_lock', idOf(second), String((body || {}).action || ''), ip);
       return { status: 200, json: { member: target } };
     }
   }
 
   if (head === 'todos') {
     // v4.20.0（审查 W-9）：连 total 一起下发，前端才能在超限时明说「仅显示最近 N 条」
-    if (is('GET') && !second) return { status: 200, json: todos.listPage(me, { since: query.get('since') }) };
+    if (is('GET') && !second) {
+      /* v5.4.0（M2/P1-4）：支持 limit / offset 分页（默认仍 2000 条；since 增量模式不变） */
+      return { status: 200, json: todos.listPage(me, {
+        since: query.get('since'), limit: query.get('limit'), offset: query.get('offset'),
+      }) };
+    }
     if (is('POST') && !second) return { status: 201, json: { todo: todos.create(me, body || {}) } };
     if (is('PATCH') && second) return { status: 200, json: { todo: todos.update(me, idOf(second), body || {}) } };
     if (is('DELETE') && second) return { status: 200, json: todos.remove(me, idOf(second)) };
@@ -4369,7 +4661,10 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
   if (head === 'posts') {
     // q = 动态搜索关键词（匹配正文 / 标签 / 作者）
     if (is('GET') && !second) {
-      return { status: 200, json: { posts: posts.list(me, query.get('limit'), query.get('q')) } };
+      /* v5.4.0（M2/P1-4）：分页 / 搜索 / 增量（limit / before / q / since） */
+      return { status: 200, json: posts.page(me, {
+        limit: query.get('limit'), q: query.get('q'), before: query.get('before'), since: query.get('since'),
+      }) };
     }
     if (is('POST') && !second) return { status: 201, json: { post: posts.create(me, body || {}) } };
     // v1.9.0 动态共创：往某条动态里追加内容（/api/posts/:id/contrib）
@@ -4410,14 +4705,21 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       return { status: 200, json: records.removeCategory(me, (body || {}).name, recordsKey) };
     }
     if (is('GET') && !second) {
+      /* v5.4.0（M2/P1-4）：records 支持 limit / offset 分页，响应带 hasMore */
+      const page = records.page(me, {
+        category: query.get('category'),
+        q: query.get('q'),
+        // v1.9.0 归档筛选：''（默认，只看未归档）/ '1'（只看已归档）/ 'all'（全都看）
+        archived: query.get('archived'),
+        limit: query.get('limit'),
+        offset: query.get('offset'),
+      }, recordsKey);
       return { status: 200, json: {
-        records: records.list(me, {
-          category: query.get('category'),
-          q: query.get('q'),
-          // v1.9.0 归档筛选：''（默认，只看未归档）/ '1'（只看已归档）/ 'all'（全都看）
-          archived: query.get('archived'),
-        }, recordsKey),
-        // 已删除（隐藏）的分类随列表一起下发，这样「删了分类」对全家人都立即生效，
+        records: page.records,
+        hasMore: page.hasMore,
+        limit: page.limit,
+        offset: page.offset,
+        // 已删除（隐藏）的分类随列表一起下发，这样「删了分类」对全家人立即生效，
         // 不必等管理员再进设置页（分类不是独立表，前端要自己把隐藏名单扣掉）
         hiddenCategories: loadHiddenCategories(),
       } };
@@ -4718,28 +5020,99 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
   }
 
   if (head === 'media' && is('GET') && second) {
-    const file = mediaPath(second);
+    let file = mediaPath(second);
+    /* v5.4.0（M2/P1-3）：列表请求的 <id>.thumb.jpg 不存在（旧图 / 小图没生成缩略图）→
+       按 ?t=<ext> 回退到原图，列表不裂图；灯箱仍按 data-src 取原图。 */
+    if (!file && /\.thumb\.jpg$/.test(second)) {
+      const ext = String(query.get('t') || '').toLowerCase();
+      if (/^(jpe?g|png|gif|webp|bmp|avif)$/.test(ext)) {
+        file = mediaPath(second.replace(/\.thumb\.jpg$/, '.' + ext));
+      }
+    }
     if (!file) throw fail('图片不存在', 404);
-    return { status: 200, file };
+    /* v5.4.0（M2/P1-5）：媒体访问鉴权 —— 家庭资源成员可读；私密 / 指定可见只给作者与名单；
+       记录本锁未解锁（无 x-records-key 或 ?rk=）→ 403；孤儿 / 未引用文件仅上传者（管理员兜底）。 */
+    const verdict = mediafiles.access(second, me, recordsKey || query.get('rk'));
+    if (!verdict.allow) {
+      throw fail(verdict.locked ? '记录本已上锁，请先解锁' : '无权访问该媒体文件', verdict.status || 403);
+    }
+    return { status: 200, file, mediaCache: verdict.cache || 'short' };
   }
 
   // 附件下载：?name= 是原始文件名，只用于 Content-Disposition，服务端会做清洗
   if (head === 'file' && is('GET') && second) {
     const file = mediaPath(second);
     if (!file) throw fail('附件不存在', 404);
-    return { status: 200, file, download: safeDownloadName(query.get('name'), path.extname(file).slice(1)) };
+    /* v5.4.0（M2/P1-5）：附件下载与媒体同口径鉴权（记录本附件未解锁 → 403） */
+    const verdict = mediafiles.access(second, me, recordsKey || query.get('rk'));
+    if (!verdict.allow) {
+      throw fail(verdict.locked ? '记录本已上锁，请先解锁' : '无权访问该附件', verdict.status || 403);
+    }
+    return { status: 200, file, mediaCache: verdict.cache || 'short', download: safeDownloadName(query.get('name'), path.extname(file).slice(1)) };
   }
 
-  if (head === 'backup' && is('GET')) {
-    return {
-      status: 200,
-      json: backup.export(me),
-      download: `family-hub-backup-${new Date().toISOString().slice(0, 10)}.json`,
-    };
+  /* ── v5.3.0（M1/P0-2 + P0-6）：落盘备份 / 每日热备 / 流式恢复 ──
+     与 P0-2 的「落盘 + 分卷」合并成一套：
+       GET  /api/backup                    旧的单 JSON 导出（含 base64，仅适合小数据量）
+       GET  /api/backup/status             最近一次备份 / 下一次计划 / 磁盘余量
+       GET  /api/backup/list               备份记录列表
+       POST /api/backup/run                立即备份（落盘）
+       POST /api/backup/verify/<id>        重新校验完整性
+       GET  /api/backup/download/<id>      流式下载 tar 归档
+       POST /api/backup/restore            用服务器上的备份 id 恢复
+       POST /api/backup/restore-upload     上传 tar 归档恢复（server.js 已流式落临时文件） */
+  if (head === 'backup') {
+    if (is('GET') && !second) {
+      return {
+        status: 200,
+        json: backup.export(me),
+        download: `family-hub-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      };
+    }
+    if (!me.is_admin) throw fail('只有管理员可以管理备份', 403);
+    if (is('GET') && second === 'status') return { status: 200, json: backupStore.status() };
+    if (is('GET') && second === 'list') return { status: 200, json: { backups: backupStore.list(query.get('limit')) } };
+    if (is('GET') && second === 'download' && third) {
+      const len = backupStore.tarContentLength(third); // 编号非法 / 不存在时在这里抛 400 / 404
+      const stream = backupStore.tarStream(third);
+      return {
+        status: 200,
+        stream,
+        headers: {
+          'Content-Type': 'application/x-tar',
+          'Content-Length': len,
+          'Content-Disposition': `attachment; filename="${backupStore.tarFileName(third)}"`,
+          'Cache-Control': 'private, no-store',
+        },
+      };
+    }
+    if (is('POST') && second === 'run') {
+      const rec = await backupStore.runBackup({ kind: 'manual', trigger: 'manual' });
+      audit.log(me, 'backup.run', rec && rec.id, '', ip);
+      return { status: 200, json: { ok: true, backup: rec, status: backupStore.status() } };
+    }
+    if (is('POST') && second === 'verify' && third) {
+      return { status: 200, json: backupStore.verify(third) };
+    }
+    if (is('POST') && second === 'restore') {
+      const id = String((body || {}).id || '').trim();
+      const out = backupStore.restoreFromId(id);
+      audit.log(me, 'backup.restore', id, '', ip);
+      return { status: 200, json: { restored: out.stats, backup: out.backup }, session: { action: 'destroy' } };
+    }
+    if (is('POST') && second === 'restore-upload') {
+      const tarPath = body && body.tarPath;
+      const out = await backupStore.restoreFromTarFile(tarPath);
+      audit.log(me, 'backup.restore_upload', '', '', ip);
+      return { status: 200, json: { restored: out.stats }, session: { action: 'destroy' } };
+    }
+    return null;
   }
 
   if (head === 'restore' && is('POST')) {
-    return { status: 200, json: { restored: backup.restore(me, body) }, session: { action: 'destroy' } };
+    const stats = backup.restore(me, body);
+    audit.log(me, 'restore.json', '', '', ip);
+    return { status: 200, json: { restored: stats }, session: { action: 'destroy' } };
   }
 
   return null;

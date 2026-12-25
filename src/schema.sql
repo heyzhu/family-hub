@@ -566,3 +566,73 @@ CREATE TABLE IF NOT EXISTS password_resets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets (user_id, id DESC);
+
+
+-- ─────────────────────────────────────────────────────────────
+-- v5.3.0（M1/P0-2 + P0-6）· 落盘备份 / 每日热备的执行记录
+-- ─────────────────────────────────────────────────────────────
+-- 一条 = 一次备份尝试（成功或失败）。备份目录在 BACKUP_DIR/<id>/（family.db + uploads/ + meta.json）。
+-- 本表刻意不进备份/恢复（它描述的是「这台机器什么时候备份过」，不该跟着数据搬走）。
+-- status: ok = 快照与 uploads 快照都完成且 integrity_check 通过；failed = 失败（error 写原因）。
+CREATE TABLE IF NOT EXISTS backup_runs (
+  id            TEXT    PRIMARY KEY,
+  kind          TEXT    NOT NULL DEFAULT 'auto',          -- auto | manual
+  status        TEXT    NOT NULL DEFAULT 'ok' CHECK (status IN ('ok','failed')),
+  started_at    TEXT    NOT NULL DEFAULT '',
+  finished_at   TEXT    NOT NULL DEFAULT '',
+  duration_ms   INTEGER NOT NULL DEFAULT 0,
+  db_bytes      INTEGER NOT NULL DEFAULT 0,               -- family.db 快照大小
+  uploads_bytes INTEGER NOT NULL DEFAULT 0,               -- uploads 快照的逻辑大小（硬链接不额外占盘）
+  uploads_files INTEGER NOT NULL DEFAULT 0,               -- uploads 快照的文件数（校验时比对）
+  total_bytes   INTEGER NOT NULL DEFAULT 0,               -- 备份目录总大小
+  dir           TEXT    NOT NULL DEFAULT '',              -- BACKUP_DIR 下的子目录名（= id）
+  integrity     TEXT    NOT NULL DEFAULT '',              -- ok / fail: 原因
+  error         TEXT    NOT NULL DEFAULT '',
+  trigger_src   TEXT    NOT NULL DEFAULT ''               -- manual | schedule
+);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_started ON backup_runs (started_at DESC);
+
+
+-- ─────────────────────────────────────────────────────────────
+-- v5.4.0（M2/P1-5）· 媒体文件归属映射（/api/media 与 /api/file 的访问鉴权依据）
+-- ─────────────────────────────────────────────────────────────
+-- name = uploads 下的文件名（主文件；.thumb.jpg / .cover.jpg 派生文件跟随主文件判定）。
+-- ref_type: upload（刚上传未挂到内容，仅上传者）/ post（ref_id=posts.id）/
+--           contrib（ref_id=所属 posts.id，可见性跟随动态）/ record（ref_id=records.id）/
+--           avatar（任何登录成员可读）/ orphan（历史无归属，仅管理员）。
+-- 可见性不缓存在本表：每次判定实时读宿主行的 visibility / visible_to，改了可见性立即生效。
+CREATE TABLE IF NOT EXISTS media_files (
+  name          TEXT    PRIMARY KEY,
+  owner_user_id INTEGER NOT NULL DEFAULT 0,
+  ref_type      TEXT    NOT NULL DEFAULT 'upload',
+  ref_id        INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_media_owner ON media_files (owner_user_id);
+
+
+-- ─────────────────────────────────────────────────────────────
+-- v5.5.0（M3/P2-4）· 调度器租约锁 + 审计日志
+-- ─────────────────────────────────────────────────────────────
+-- 调度器租约锁：所有定时任务执行前先抢锁（单实例零成本，多实例不重复推送 / 不重复备份）。
+-- locked_until <= now 的租约视为过期，可被别的进程抢占。
+CREATE TABLE IF NOT EXISTS scheduler_locks (
+  name         TEXT PRIMARY KEY,
+  owner        TEXT NOT NULL DEFAULT '',
+  locked_until TEXT NOT NULL DEFAULT '',
+  updated_at   TEXT NOT NULL DEFAULT ''
+);
+
+-- 审计日志：登录 / 注册 / 改密 / 保存设置 / 备份与恢复 / 成员停用启用重置 / 记录本锁管理。
+-- 只追加，不提供修改/删除接口；不进备份/恢复（描述的是这台机器的操作历史）。
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  at       TEXT    NOT NULL DEFAULT '',
+  user_id  INTEGER NOT NULL DEFAULT 0,
+  username TEXT    NOT NULL DEFAULT '',
+  action   TEXT    NOT NULL DEFAULT '',
+  target   TEXT    NOT NULL DEFAULT '',
+  detail   TEXT    NOT NULL DEFAULT '',
+  ip       TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_logs (at DESC);

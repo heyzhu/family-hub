@@ -99,7 +99,9 @@
   /* 动效：只用于 hover / 焦点 / 入场，一律 ≤ 220ms */
   --ease: cubic-bezier(.33, .72, .30, 1);
   --ease-soft: cubic-bezier(.16, .84, .44, 1);
-  --t-fast: .14s;
+  /* v5.5.0（M3/P2-3）：统一动效时长 —— 快 120ms / 常规 200ms */
+  --t-fast: 120ms;
+  --t-base: 200ms;
   --t-mid: .22s;
 
   /* 结构尺寸：★ 下面几个数值同时被「5 条待办一屏」的高度预算引用（见 e2e 校验），
@@ -195,7 +197,7 @@
   --ink-inverse: #ffffff;
   --text: #251c16;
   --text-2: #5a504a;
-  --muted: #7b726d;
+  --muted: #6b635d;
   --primary: #9f5830;
   --primary-dark: #8b3f0e;
   --primary-soft: #f7efec;
@@ -279,7 +281,7 @@
   --ink-inverse: #ffffff;
   --text: #261b1b;
   --text-2: #5b4f4f;
-  --muted: #7d7171;
+  --muted: #6d6261;
   --primary: #a84d45;
   --primary-dark: #93322c;
   --primary-soft: #f8efed;
@@ -359,7 +361,7 @@
   --ink-inverse: #ffffff;
   --text: #1a1e27;
   --text-2: #4e535c;
-  --muted: #70747d;
+  --muted: #61656d;
   --primary: #566ba1;
   --primary-dark: #40558e;
   --primary-soft: #eff1f7;

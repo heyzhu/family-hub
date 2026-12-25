@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Syntax check (server / src / public / tests)
+        run: |
+          node --check server.js
+          for f in src/*.js public/*.js tests/*.mjs; do node --check "$f"; done
+      # tests/ 下全部用 Node 内置模块（node:test / node:sqlite），不依赖 npm install。
+      # 覆盖：备份导入导出对拍、每日热备/保留/调度、静态资源指纹与 br/gzip、/api/bootstrap 与缩略图、
+      # 分页与增量、媒体访问鉴权、周期性规则、一句话记账、认证退避、主链路冒烟（含 .cjs MIME 检查）。
+      - name: Unit / API / static tests (node --test)
+        run: node --test

@@ -6138,3 +6138,11 @@ button.btn-icon[data-act="app-search"].on { color: var(--primary); }
 @media (max-width: 420px) {
   .bill-input-row [data-act="bill-send"] { padding: 0 14px; }
 }
+
+
+/* v5.5.0（M3/P2-1）：Ctrl/⌘K 命令面板（复用 .modal 外观，只补内部列表） */
+.cmd-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; max-height: 52vh; overflow: auto; }
+.cmd-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; text-align: left; padding: 9px 12px; border-radius: 10px; border: 1px solid transparent; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.cmd-item em { font-style: normal; opacity: .62; font-size: .82em; flex: none; }
+.cmd-item.on, .cmd-item:hover { background: var(--primary-wash, rgba(0, 0, 0, .06)); border-color: var(--primary-line, transparent); }
+.cmd-empty { padding: 12px; opacity: .7; font-size: .9em; }

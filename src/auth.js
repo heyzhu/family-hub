@@ -651,7 +651,15 @@ function parseCookies(header) {
     const eq = part.indexOf('=');
     if (eq < 0) continue;
     const key = part.slice(0, eq).trim();
-    if (key) out[key] = decodeURIComponent(part.slice(eq + 1).trim());
+    if (!key) continue;
+    /* v5.3.0（M1/P0-4）：畸形百分号编码（如 fh_session=%E0%A4%A）会让 decodeURIComponent
+       抛 URIError —— 原来一路冒到顶层变成全站 500。Cookie 解析失败按空值处理（视同未登录），
+       不得向上抛。 */
+    try {
+      out[key] = decodeURIComponent(part.slice(eq + 1).trim());
+    } catch {
+      out[key] = '';
+    }
   }
   return out;
 }

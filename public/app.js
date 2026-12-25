@@ -42,16 +42,9 @@
     return API_BASE && s.charAt(0) === '/' ? API_BASE + s : s;
   };
 
-  /* v5.2.1：Mediabunny 默认用 blob: URL 创建 worker，会被本站 CSP 的
-     `script-src 'self'` / `worker-src` 拒绝 —— 表现为「转码静默失败、视频原样上传」。
-     官方文档给出的解法是自托管 worker 文件并设这个全局符号；我们的 worker 与页面同源，
-     CSP 放行。必须在任何转码调用之前设置好。 */
-  try {
-    if (typeof globalThis !== 'undefined' && typeof Symbol === 'function' && typeof Symbol.for === 'function'
-        && window.Mediabunny) {
-      globalThis[Symbol.for('mediabunny:workerUrl')] = assetUrl('/vendor/mediabunny/mediabunny.worker.js');
-    }
-  } catch { /* 环境不支持则跳过，转码会走降级分支，不影响上传 */ }
+  /* v5.2.1 / v5.4.0（M2/P1-1）：Mediabunny（约 750KB）不再由 index.html 同步加载 ——
+     改在选视频时按需加载（见 loadMediabunny）。它用 blob: URL 创建 worker 会被本站 CSP 拒绝，
+     所以加载成功后再设 globalThis[Symbol.for('mediabunny:workerUrl')] 为同源 worker 文件。 */
 
   /* 站点名称：v1.8.0 起由管理员在「家庭设置」里自定义，值来自服务端（/api/config 与
      /api/settings 都会下发）。这里保留一份出厂默认值，用于「恢复默认」以及
@@ -274,6 +267,17 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   /** 记录本解锁凭证：存在 sessionStorage，关闭页面即失效（服务端逐一校验） */
   function recordsKey() {
     try { return sessionStorage.getItem('fh-records-key') || ''; } catch { return ''; }
+  }
+
+  /** v5.4.0（M2/P1-5）：记录本解锁后，图片 / 附件由浏览器的 <img>/<a> 直接请求，带不上 x-records-key 头 ——
+      把解锁凭证作为 ?rk= 附在记录类媒体地址上（服务端 /api/media 与 /api/file 同样接受它）。
+      未解锁（recordsKey 为空）或非 /api/media /api/file 地址时原样返回。 */
+  function withRecordsKey(u) {
+    const v = String(u == null ? '' : u);
+    const k = recordsKey();
+    if (!k || !/^\/api\/(media|file)\//.test(v)) return v;
+    if (/[?&]rk=/.test(v)) return v;
+    return v + (v.includes('?') ? '&' : '?') + 'rk=' + encodeURIComponent(k);
   }
 
   /* ── 提交去重（v5.0.9 · 第 4 项：弱网 / 手机卡顿不重复创建）─────
@@ -602,6 +606,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     recShowArchived: false,         // 记录本：是否切到「已归档」列表（v1.9.0）
     recHidden: [],                  // 已删除（隐藏）的分类（v1.6.0，随 /api/records 下发）
     postQuery: '',                  // 动态搜索关键词（v1.5.0）
+    /* v5.4.0（M2/P1-4）：分页 / 增量 / 服务端搜索状态 */
+    postHasMore: false, postNextBefore: null, postsUpdatedAt: '',
+    postSearchList: null, postSearchHasMore: false, postSearchNextBefore: null,
+    recHasMore: false, todoHasMore: false,
     /* v4.28.9 需求 6：动态搜索收进标签行的放大镜里，默认收起。同样必须进 DATA_SIG。 */
     postSearchOpen: false,
     postTag: '',
@@ -654,6 +662,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        v4.15.0 需求 2：分区扩到 9 个，新增 ai（AI 参数）/ cat（分类与预算）——
        它们原来在「记账设置」页签里。 */
     meOpen: { profile: false, members: false, notify: false, push: false, ai: false, cat: false, backup: false, system: false },
+    // v5.3.0（M1/P0-6）：「我的 → 数据备份」的状态与最近备份列表（仅管理员，null = 还没拉过）
+    backup: null,
     /* v4.16.0 需求 4：推送渠道设置里各渠道配置的折叠状态。
        ★ v4.28.5 需求 2：四条通道**全部默认收起**，且各自独立。
          之前只写了 mail / wecom 两个键，飞书和钉钉因为「undefined 当作展开」默认就是开的；
@@ -799,10 +809,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const list = Array.isArray(items) ? items.filter((a) => a && a.path) : [];
     if (!list.length) return '';
     return `<div class="attach-list ${cls || ''}">` + list.map((a) =>
-      `<a class="attach" href="${esc(attachUrl(a))}" data-act="attach-download" data-url="${esc(attachUrl(a))}"
+      `<a class="attach" href="${esc(withRecordsKey(attachUrl(a)))}" data-act="attach-download" data-url="${esc(withRecordsKey(attachUrl(a)))}"
           title="下载 ${esc(a.name)}">${
         a.cover
-          ? `<img class="att-thumb" src="${esc(a.cover)}" alt="" loading="lazy">`
+          ? `<img class="att-thumb" src="${esc(withRecordsKey(a.cover))}" alt="" loading="lazy">`
           : `<span class="att-ico">${fileIcoHtml(a.name)}</span>`}` +
       `<span class="att-name">${esc(a.name)}</span><span class="att-size">${esc(fmtBytes(a.size))}</span></a>`).join('') +
       '</div>';
@@ -1082,6 +1092,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
          点放大镜就完全没反应（这正是本轮 e2e 抓到的问题）。 */
       state.todoSearchOpen]),
     moments: () => JSON.stringify([state.posts, state.postQuery, state.postTag,
+      /* v5.4.0（M2/P1-4）：分页 / 服务端搜索状态影响「加载更多」按钮与列表内容 */
+      state.postHasMore, state.postNextBefore, state.postSearchList, state.postSearchHasMore, state.postSearchNextBefore,
       state.compose, state.composeOpen,
       /* v4.28.9 需求 6：搜索框展开 / 收起同样是屏幕内容 */
       state.postSearchOpen,
@@ -1094,7 +1106,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       state.postMenu, state.postOpen,
       /* v6.0.1：进 / 出动态详情页也是界面状态（列表 ↔ 详情是两套 DOM） */
       state.postViewId]),
-    records: () => JSON.stringify([state.records, state.recQuery, state.recCategory,
+    records: () => JSON.stringify([state.records, state.recQuery, state.recCategory, state.recHasMore,
       /* v4.28.9 需求 8：记录本搜索框的展开 / 收起 */
       state.recSearchOpen,
       state.recShowArchived, state.recHidden,
@@ -1113,6 +1125,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     me: () => JSON.stringify([state.me, state.theme, state.members, state.settings, state.prefs, state.wecom,
       /* v4.10.0：系统状态卡片（版本 / DB / AI 状态）也是屏幕内容 */
       state.systemStatus,
+      /* v5.3.0（M1/P0-6）：数据备份状态与最近备份列表（立即备份 / 校验后要重绘） */
+      state.backup,
       /* v4.12.0：「我的」拆成 7 个可折叠分区，哪几块展开着同样是界面状态 ——
          不进指纹的话，点「展开」那次 render 会被早退（和 v4.11.0 换主题是同一个坑）。 */
       state.meOpen, state.prefsGlobal,
@@ -1270,7 +1284,12 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
     // 页签显隐与底栏高亮：即使内容没变也必须做（切页签本来就是「只换显隐」）
     $$('#main .view').forEach((v) => v.classList.toggle('hidden', v !== el));
-    $$('#tabbar button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.tab));
+    $$('#tabbar button').forEach((b) => {
+      const on = b.dataset.tab === state.tab;
+      b.classList.toggle('on', on);
+      /* v5.5.0（M3/P2-1）：当前导航给读屏一个 aria-current="page" */
+      if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    });
     /* v6.5.0：把玻璃胶囊挪到当前页签上（首次不播动画，见 moveTabInk 里的 placed 判断） */
     moveTabInk(true);
     /* v4.28.8：把当前页签写到 body 上 —— 待办页在桌面宽屏要「撑满整行」，
@@ -1304,6 +1323,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       growAutos(el);                // 切页签回来时高度可能还没算过（幂等，很便宜）
       paintDots();
       mountArtPlayers();            // v4.26.0：切回动态页签时补挂播放器（已挂的是空操作）
+      syncHash();                   // v5.5.0（M3/P2-2）：早退也要同步地址栏 hash（切回旧页签）
       return;                       // ← 数据没变：不动 DOM，播放中的视频与输入框全都不受影响
     }
 
@@ -1337,6 +1357,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     growAutos(el);        // v4.13.0：多行输入框按内容定高（值在 restoreInputs 之后才是最终的）
     paintDots();          // 底部红点（v1.9.0）
     mountArtPlayers();    // v4.26.0：给新渲染出来的视频挂 ArtPlayer（无视频时直接返回）
+    syncHash();           // v5.5.0（M3/P2-2）：地址栏 hash 与当前 tab / 详情页同步
   }
 
   /* ═══ v6.0.2：右下角悬浮 ＋ 与顶部菜单条 ═════════════════════
@@ -2356,8 +2377,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           : '<div class="empty"><span class="em"><span class="ico ico-note" aria-hidden="true"></span></span>没有符合条件的待办</div>'}
         ${rest > 0 ? `<button type="button" class="btn-ghost btn-more" data-act="todo-more">加载更多（还有 ${rest} 条）</button>` : ''}
         ${state.todoTruncated
-          ? `<div class="note-box todo-trunc">⚠️ 这条列表一次最多加载 ${state.todos.length} 条（家庭里共有 ${state.todoTotal} 条）。
-              更早的没有显示出来 —— 可以把不用的重复提醒「结束重复」，或删掉过期事项。</div>`
+          ? `<div class="note-box todo-trunc">⚠️ 已加载 ${state.todos.length} / 共 ${state.todoTotal} 条待办
+              <button type="button" class="btn-soft btn-sm" data-act="todos-more-server">继续加载</button></div>`
           : ''}
       </div>`;
   }
@@ -2492,7 +2513,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
             ${c.content ? `<div class="contrib-text">${esc(c.content)}</div>` : ''}
             ${(c.images || []).length
               ? `<div class="post-imgs n${Math.min(c.images.length, 9)}" data-gal="${esc(JSON.stringify(c.images))}">${c.images
-                  .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}">`).join('')}</div>`
+                  .map((src) => `<img src="${esc(thumbUrl(src))}" loading="lazy" decoding="async" alt="" data-act="img-view" data-src="${esc(src)}">`).join('')}</div>`
               : ''}
             ${videoPlayerHtml(c.videos || [], c.videoCovers)}
           </div>
@@ -2618,7 +2639,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const tagChips = isWide() ? '' : postTagRowHtml(true);
 
     const q = state.postQuery.trim().toLowerCase();
-    const all = state.posts;
+    /* v5.4.0（M2/P1-4）：有关键词时把服务端搜索结果（能搜到未加载的旧动态）与已加载的动态合并，
+       再走同一套本地过滤（评论 / 共创也参与匹配，与既有搜索语义一致） */
+    const serverQ = !!q && Array.isArray(state.postSearchList);
+    let all = state.posts;
+    if (serverQ) {
+      const seen = new Set(state.posts.map((p) => Number(p.id)));
+      all = state.posts.concat(state.postSearchList.filter((p) => !seen.has(Number(p.id))));
+    }
     const list = all
       .filter((p) => !state.postTag || p.tags.includes(state.postTag))
       .filter((p) => {
@@ -2648,7 +2676,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
     /* v6.0.2：＋ 挪到 #fab-layer（见 fabHtml）—— 它得脱离视图层，
        否则页签切换的位移动画会把 position:fixed 的按钮当参照，圆会跟着整页滑走。 */
-    return `<div class="post-tools moments-body">${pgHead}${tagChips}${searchRow}${hintRow}${masonry}</div>`;
+    return `<div class="post-tools moments-body">${pgHead}${tagChips}${searchRow}${hintRow}${masonry}${postsMoreHtml(q)}</div>`;
   }
 
   /* ═══ v6.0.3：PC 端动态（v5.1.1 版式）══════════════════════════
@@ -2667,7 +2695,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const tagChips = isWide() ? '' : postTagRowHtml(true);
 
     const q = state.postQuery.trim().toLowerCase();
-    const all = state.posts;
+    /* v5.4.0（M2/P1-4）：有关键词时把服务端搜索结果（能搜到未加载的旧动态）与已加载的动态合并，
+       再走同一套本地过滤（评论 / 共创也参与匹配，与既有搜索语义一致） */
+    const serverQ = !!q && Array.isArray(state.postSearchList);
+    let all = state.posts;
+    if (serverQ) {
+      const seen = new Set(state.posts.map((p) => Number(p.id)));
+      all = state.posts.concat(state.postSearchList.filter((p) => !seen.has(Number(p.id))));
+    }
     const list = all
       .filter((p) => !state.postTag || p.tags.includes(state.postTag))
       .filter((p) => {
@@ -2693,7 +2728,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           all.length > list.length ? ` · 共 ${all.length} 条` : ''}</div>`
       : '';
 
-    return `<div class="post-tools moments-body desk-feed">${tagChips}${searchRow}${hintRow}${feed}</div>`;
+    return `<div class="post-tools moments-body desk-feed">${tagChips}${searchRow}${hintRow}${feed}${postsMoreHtml(q)}</div>`;
   }
 
   /* v6.8.2 需求 2：同一列的上下间距必须一致。
@@ -2726,7 +2761,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const v0 = (p.videos || []).length ? String(p.videos[0]) : '';
     const vposter = v0 ? posterOf(v0, p.videoCovers) : '';
     const cover = p.images.length
-      ? `<div class="mimg" style="background-image:url('${esc(assetUrl(p.images[0]))}')"></div>`
+      ? `<div class="mimg" style="background-image:url('${esc(thumbUrl(p.images[0]))}')"></div>`
       : (p.videos || []).length
         ? `<div class="mimg mvid"${vposter ? ` style="background-image:url('${esc(assetUrl(vposter))}')"` : ''}><span class="mvid-play" aria-hidden="true">▶</span><span class="mvid-n">${p.videos.length} 段视频</span></div>`
         : '';
@@ -2785,7 +2820,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const canContrib = p.visibility === 'family' || p.mine;
     const imgsHtml = p.images.length
       ? `<div class="post-imgs n${Math.min(p.images.length, 9)}" data-gal="${esc(JSON.stringify(p.images))}">${p.images
-          .map((src) => `<img src="${esc(assetUrl(src))}" loading="lazy" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`).join('')}</div>`
+          .map((src) => `<img src="${esc(thumbUrl(src))}" loading="lazy" decoding="async" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`).join('')}</div>`
       : '';
     const tagsHtml = p.tags.length
       ? `<div class="post-tags">${p.tags.map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}</div>`
@@ -2953,7 +2988,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       : `<div class="card empty"><span class="em">${state.recShowArchived ? '<span class="ico ico-file-archive" aria-hidden="true"></span>' : '<span class="ico ico-note" aria-hidden="true"></span>'}</span>${
           state.recShowArchived ? '还没有归档的记录（长按记录即可归档）' : '还没有记录，把重要的信息存进来吧'}</div>`;
 
-    return pgHead + chipsRow + searchRow + listHtml;
+    return pgHead + chipsRow + searchRow + listHtml + recordsMoreHtml();
   }
 
   /* ── 记录列表行（v6.0.1：demo 的 .li 紧凑行）───────────────
@@ -3031,7 +3066,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        否则会留下一条空白的卡片边。 */
     const toolsBar = (chipsRow || searchRow)
       ? `<div class="card card-pad rec-tools-desk">${chipsRow}${searchRow}</div>` : '';
-    return toolsBar + listHtml;
+    return toolsBar + listHtml + recordsMoreHtml();
   }
 
   /** 正文里的勾选进度：{ done, total }；没有勾选行时 total = 0 */
@@ -3157,6 +3192,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       /* 只认站内 /api/ 路径，防止 javascript: / data: 之类的伪协议混进 <img src> */
       if (!/^\/api\//.test(src)) return alt || '';
       if (opts && opts.noImg) return '';
+      /* v5.4.0（M2/P1-5）：记录本解锁后图片由 <img> 直接请求 → 把解锁凭证以 ?rk= 附在地址上 */
+      src = withRecordsKey(src);
       return `<img class="rec-img" src="${src}" alt="${alt || '图片'}" loading="lazy" `
         + `data-act="img-view" data-src="${src}" title="点击放大">`;
     });
@@ -3341,13 +3378,13 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     /* v4.17.0 需求 2/3：整页可看的图（正文内联 + 图片附件）合成**一个灯箱图组**，
        挂在 .rec-view 根上 —— 正文图、附件图点开都能左右翻到彼此；
        图片附件的备注（recImgNote）显示在对应图下方。 */
-    const gal = recContentImgs(r.content).concat(imgs.map(recImgSrc));
+    const gal = recContentImgs(r.content).concat(imgs.map(recImgSrc)).map(withRecordsKey);
     const imgsHtml = imgs.length
       ? `<div class="rec-view-imgs">` + imgs.map((im) => {
           const src = recImgSrc(im);
           const note = recImgNote(im);
           return `<figure class="rec-view-fig">`
-            + `<img src="${esc(assetUrl(src))}" loading="lazy" alt="${esc(note || '图片')}" data-act="img-view" data-src="${esc(src)}" title="点击放大">`
+            + `<img src="${esc(withRecordsKey(thumbUrl(src)))}" loading="lazy" decoding="async" alt="${esc(note || '图片')}" data-act="img-view" data-src="${esc(withRecordsKey(src))}" title="点击放大">`
             + (note ? `<figcaption>${esc(note)}</figcaption>` : '')
             + `</figure>`;
         }).join('') + '</div>'
@@ -3374,7 +3411,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const sc = $('#main');
     if (sc) state.recScroll = sc.scrollTop;
     recViewId = Number(r.id);
-    render();
+    withViewTransition(() => render());
     if (sc) sc.scrollTop = 0;
   }
 
@@ -5562,6 +5599,30 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     freshAt.sys = Date.now();       // v5.1.1：同上，失败也记，避免弱网时反复重试
   }
 
+  /* v5.3.0（M1/P0-6）：「我的 → 数据备份」的状态与最近备份列表（仅管理员）。
+     失败也记 freshAt，避免弱网时每轮重试；页面先用上次结果兜底。 */
+  async function refreshBackupInfo() {
+    if (!state.me || !state.me.is_admin) return;
+    try {
+      const [st, ls] = await Promise.all([
+        api('/api/backup/status'),
+        api('/api/backup/list?limit=20'),
+      ]);
+      state.backup = { status: st || null, list: (ls && ls.backups) || [] };
+    } catch (err) {
+      state.backup = { status: null, list: [], error: (err && err.message) || '加载失败' };
+    }
+    freshAt.backup = Date.now();
+  }
+
+  /** v5.3.0：备份大小的人类可读写法（B / KB / MB） */
+  function backupFmtSize(n) {
+    const v = Number(n) || 0;
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
+    if (v >= 1024) return Math.round(v / 1024) + ' KB';
+    return v + ' B';
+  }
+
   /* ── v4.5.0 需求 5：企业微信配置弹窗 ───────────────────
      v4.16.0 需求 4：这个弹窗只留**接入凭证**五项。
      账号映射、回调地址、开关都搬到页面上的「企业微信推送」折叠区里了 ——
@@ -6010,19 +6071,61 @@ return `
         ${hookBox('dingtalk', '钉钉', dtOpen, dtOn, dtSt)}
         `;
 
-    /* —— ⑥ 数据备份（仅管理员）—— */
-    const backupBody = `
+    /* —— ⑥ 数据备份（仅管理员）——
+       v5.3.0（M1/P0-2 + P0-6）：新增「每日自动备份（服务器落盘）/ 立即备份 / 校验 / 下载归档 /
+       按归档恢复」，旧的 JSON 导出与恢复保留为小数据量兼容通道（入口不变）。 */
+    const backupBody = (() => {
+      const b = state.backup || null;
+      const st = (b && b.status) || null;
+      const bk = st && st.last;
+      const list = (b && b.list) || [];
+      const timeOf = (iso) => {
+        try { return new Date(iso).toLocaleString('zh-CN', { hour12: false }); } catch { return String(iso || ''); }
+      };
+      const planTime = (st && st.schedule && st.schedule.time)
+        || (state.settings && state.settings.backupTime) || '03:30';
+      const lastLine = bk
+        ? `最近备份：${esc(timeOf(bk.finishedAt || bk.startedAt))} · ${esc(backupFmtSize(bk.totalBytes))} · 校验${bk.integrity === 'ok' ? '通过' : '异常'}`
+        : (b && b.error ? `状态读取失败：${esc(b.error)}` : (b ? '还没有备份过' : '正在读取备份状态…'));
+      const rows = list.slice(0, 6).map((r) => {
+        const ok = r.status === 'ok';
+        return `
+          <div class="row">
+            <div class="r-label"><b>${esc(r.kind === 'manual' ? '手动备份' : '自动备份')} · ${esc(timeOf(r.startedAt))}</b>
+              <small>${ok
+                ? `${esc(backupFmtSize(r.totalBytes))} · 上传文件 ${Number(r.uploadsFiles) || 0} 个 · 校验${r.integrity === 'ok' ? '通过' : '异常'}`
+                : `失败：${esc(r.error || '未知原因')}`}</small></div>
+            ${ok ? `<span class="bk-acts">
+              <button type="button" class="btn-ghost btn-sm" data-act="backup-verify" data-id="${esc(r.id)}">校验</button>
+              <button type="button" class="btn-ghost btn-sm" data-act="backup-dl-one" data-id="${esc(r.id)}">下载</button>
+              <button type="button" class="btn-ghost btn-sm" data-act="backup-restore-id" data-id="${esc(r.id)}">恢复</button>
+            </span>` : ''}
+          </div>`;
+      }).join('');
+      return `
         <div class="row-list">
           <div class="row">
-            <div class="r-label"><b>导出备份</b></div>
+            <div class="r-label"><b>每日自动备份 ${esc(planTime)}</b>
+              <small>${lastLine}<br>保留 7 日 + 4 周 + 6 月 · 快照与上传文件都留在服务器本地，不占第二份磁盘</small></div>
+            <button type="button" class="btn-soft btn-sm" data-act="backup-run"${st && st.running ? ' disabled' : ''}>立即备份</button>
+          </div>
+          ${rows}
+          <div class="row">
+            <div class="r-label"><b>上传归档恢复</b><small>选择 .tar 备份归档（上面的「下载」得到），整体替换现有数据，不可撤销</small></div>
+            <button type="button" class="btn-ghost btn-sm" data-act="backup-restore-tar">选择归档</button>
+          </div>
+          <div class="row">
+            <div class="r-label"><b>导出 JSON 备份</b><small>旧格式（图片以 base64 内联），仅适合数据量小的家庭</small></div>
             <button type="button" class="btn-soft btn-sm" data-act="backup-download">下载</button>
           </div>
           <div class="row">
-            <div class="r-label"><b>从备份恢复</b><small>整体替换现有数据，不可撤销</small></div>
+            <div class="r-label"><b>从 JSON 备份恢复</b><small>旧格式，整体替换现有数据，不可撤销</small></div>
             <button type="button" class="btn-ghost btn-sm" data-act="backup-restore">选择文件</button>
           </div>
         </div>
-        <input type="file" accept="application/json,.json" class="hidden" id="restore-file">`;
+        <input type="file" accept="application/json,.json" class="hidden" id="restore-file">
+        <input type="file" accept="application/x-tar,.tar" class="hidden" id="restore-tar-file">`;
+    })();
 
     /* v6.0.4：「我的」页就用方案 A（一张分组卡里折叠）。
        B（卡片墙）与 C（分段）连同临时切换条一起删掉了 —— 留着两套就等于
@@ -6250,8 +6353,14 @@ return `
     window.visualViewport.addEventListener('scroll', syncModalViewport);
   }
 
+  /* v5.5.0（M3/P2-1）：弹窗焦点管理 —— 记录打开弹窗的触发元素，关闭时把焦点还回去 */
+  let lastModalFocus = null;
+
   function openModal(opts) {
-    closeModal();
+    /* 先记下触发元素再关旧弹窗（openModal 内部 closeModal(true) 不会把焦点还掉） */
+    const prevFocus = (typeof document !== 'undefined') ? document.activeElement : null;
+    closeModal(true);
+    if (prevFocus && prevFocus !== document.body) lastModalFocus = prevFocus;
     const layer = document.createElement('div');
     layer.className = 'modal-layer';
     layer.id = 'modal-layer';
@@ -6270,10 +6379,20 @@ return `
     layer.addEventListener('mousedown', (e) => { if (e.target === layer) closeModal(); });
     $('#modal-root').appendChild(layer);
     if (opts.fullscreen) syncModalViewport();
+    /* v5.5.0（M3/P2-1）：焦点移入弹窗里第一个可交互元素（跳过「关闭/✕」，优先输入框与主操作）；
+       onMount 之后若再指定了 focus，以 onMount 为准。 */
+    try {
+      const f = $$('button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', layer);
+      const target = f.find((x) => {
+        const act = x.getAttribute ? String(x.getAttribute('data-act') || '') : '';
+        return act !== 'modal-close';
+      }) || f[0];
+      if (target && typeof target.focus === 'function') target.focus();
+    } catch { /* 焦点移动失败不影响弹窗打开 */ }
     if (opts.onMount) opts.onMount(layer);
   }
 
-  function closeModal() {
+  function closeModal(keepFocus) {
     const el = $('#modal-layer');
     /* v4.3.3 需求 6：关掉「新建记录」弹窗之前，先把当前内容落成草稿。
        不在这里兜一次的话，用户「敲完最后一句直接点取消/关掉」就白写了 ——
@@ -6300,6 +6419,12 @@ return `
     /* v6.0.3：PC 端的记录查看弹窗同样要清 —— 否则关掉之后 recRefreshView
        还会拿着一个已经不存在的 id 去刷 holder（刷不到，但状态是脏的）。 */
     recModalId = null;
+    /* v5.5.0（M3/P2-1）：关闭后把焦点归还给触发元素（openModal 内部调用时传 true，不归还） */
+    if (keepFocus !== true && lastModalFocus) {
+      const t = lastModalFocus;
+      lastModalFocus = null;
+      try { if (t && t.isConnected && typeof t.focus === 'function') t.focus(); } catch { /* 忽略 */ }
+    }
   }
 
   /* ★ 取值范围是「弹窗优先，其次页面本体」。
@@ -7052,14 +7177,55 @@ return `
        降级返回原文件（保留 v5.2.0 的抽帧路径），绝不让上传失败。
      ★ 只返回 dataURL：不改服务端协议、不新增接口字段，服务端仍是纯字节搬运。
      ══════════════════════════════════════════════════════════════════ */
-  const MB = () => (typeof window !== 'undefined' && window.Mediabunny) ? window.Mediabunny : null;
+  /* v5.4.0（M2/P1-1）：转码库按需加载 —— 选视频时才注入同源脚本（767KB 不再拖慢首屏）。
+     加载成功后再设同源 worker URL：Mediabunny 默认用 blob: URL 建 worker，会被本站 CSP
+     的 script-src 'self' 拒绝（表现为「转码静默失败、视频原样上传」）。
+     任何失败都 reject 一个普通 Error，调用方降级为直接上传原文件。 */
+  let mbLoading = null;
+  function loadMediabunny() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return Promise.reject(new Error('当前环境不支持转码组件'));
+    }
+    if (window.Mediabunny) return Promise.resolve(window.Mediabunny);
+    if (mbLoading) return mbLoading;
+    mbLoading = new Promise((resolve, reject) => {
+      try {
+        const s = document.createElement('script');
+        s.src = assetUrl('/vendor/mediabunny/mediabunny.min.cjs');
+        s.async = true;
+        s.onload = () => {
+          try {
+            if (window.Mediabunny) {
+              if (typeof globalThis !== 'undefined' && typeof Symbol === 'function' && typeof Symbol.for === 'function') {
+                globalThis[Symbol.for('mediabunny:workerUrl')] = assetUrl('/vendor/mediabunny/mediabunny.worker.js');
+              }
+              resolve(window.Mediabunny);
+              return;
+            }
+          } catch { /* 落到下面的 reject */ }
+          mbLoading = null;
+          reject(new Error('转码组件加载失败，将直接上传原文件'));
+        };
+        s.onerror = () => {
+          mbLoading = null;
+          reject(new Error('转码组件加载失败，将直接上传原文件'));
+        };
+        document.head.appendChild(s);
+      } catch (err) {
+        mbLoading = null;
+        reject(err);
+      }
+    });
+    return mbLoading;
+  }
 
   /**
    * v5.2.1：浏览器端转码。成功返回 { blob, name, codec, converted }，不可用/失败返回 null。
    * 调用方只把「送去服务端的文件」换成 blob，path / cover 约定与服务端协议一字不变。
    */
   async function transcodeVideo(file) {
-    const lib = MB();
+    /* v5.4.0（M2/P1-1）：按需加载转码库；加载失败 / 不可用一律返回 null（调用方降级为原文件） */
+    const lib = await loadMediabunny().catch(() => null);
     if (!lib || typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined') return null;
     try {
       const input = new lib.Input({ source: new lib.BlobSource(file), formats: lib.ALL_FORMATS });
@@ -8791,6 +8957,33 @@ return `
     return null;
   }
 
+  /** v5.4.0（M2/P1-3）：把 /api/media/<id>.<ext> 换成 480px 缩略图地址（<id>.thumb.jpg?t=<ext>）。
+      非站内 /api/media 路径、视频封面（.cover.jpg）与缩略图自身原样返回。
+      缩略图不存在时（旧图 / 小图没生成）由服务端按 ?t= 回退到原图 —— 列表不会裂图；灯箱仍用 data-src 取原图。 */
+  function thumbUrl(p) {
+    const src = String(p == null ? '' : p);
+    if (!/^\/api\/media\/[A-Za-z0-9._-]+$/.test(src)) return assetUrl(src);
+    if (/\.(cover|thumb)\.jpg$/.test(src)) return assetUrl(src);
+    const filename = src.slice('/api/media/'.length);
+    const m = /^(.*)\.([A-Za-z0-9]+)$/.exec(filename);
+    if (!m) return assetUrl(src);
+    return API_BASE + '/api/media/' + m[1] + '.thumb.jpg?t=' + encodeURIComponent(m[2].toLowerCase());
+  }
+
+  /** v5.4.0（M2/P1-3）：为已压好的原图 dataURL 生成 480px JPEG 缩略图（失败 / 小图返回空串）。
+      小图（dataURL ≤ 120KB）不值得再生成一份 —— 服务端回退会直接给原图。 */
+  async function makeThumbDataUrl(dataUrl) {
+    try {
+      if (dataUrlBytes(dataUrl) <= 120 * 1024) return '';
+      const img = await decodeImage(dataUrl);
+      if (!img) return '';
+      const w = img.width || img.naturalWidth || 0;
+      const h = img.height || img.naturalHeight || 0;
+      if (Math.max(w, h) <= 480) return '';
+      return encodeJpeg(img, 480, 0.78);
+    } catch { return ''; }
+  }
+
   function encodeJpeg(img, edge, quality) {
     const w0 = img.width || img.naturalWidth || 1;
     const h0 = img.height || img.naturalHeight || 1;
@@ -8860,7 +9053,11 @@ return `
 
   async function uploadImage(file, onProgress) {
     const dataUrl = await prepareImageData(file);
-    const out = await xhrUpload('/api/upload', { name: file.name, dataUrl }, onProgress, uploadScope('image', file));
+    /* v5.4.0（M2/P1-3）：顺带一张 480px 缩略图（失败/小图为空），服务端落成 <id>.thumb.jpg */
+    const thumbDataUrl = await makeThumbDataUrl(dataUrl);
+    const body = { name: file.name, dataUrl };
+    if (thumbDataUrl) body.thumbDataUrl = thumbDataUrl;
+    const out = await xhrUpload('/api/upload', body, onProgress, uploadScope('image', file));
     return out.path;
   }
 
@@ -8977,12 +9174,138 @@ return `
        老服务端（或异常响应）没有这两个字段时按「没截断」处理，行为与升级前一致。 */
     state.todoTotal = Number(out.total) || (out.todos || []).length;
     state.todoTruncated = !!out.truncated;
+    if (!since) state.todoHasMore = !!out.hasMore;
     render();
   }
-  async function refreshPosts() {
+  async function refreshPosts(opts) {
+    const o = opts || {};
+    /* v5.4.0（M2/P1-4）：轮询走 since 增量 —— 无变化时服务端只回 { upToDate: true }（<1KB），
+       不重绘、不打断输入；有变化再取当前第一页。搜索状态下不走增量。 */
+    if (o.incremental && state.postsUpdatedAt && !state.postQuery.trim()) {
+      try {
+        const out = await api('/api/posts?since=' + encodeURIComponent(state.postsUpdatedAt));
+        if (out && out.upToDate) return;
+        state.posts = (out && out.posts) || [];
+        if (out) {
+          state.postHasMore = !!out.hasMore;
+          state.postNextBefore = out.nextBefore || null;
+          if (out.now) state.postsUpdatedAt = out.now;
+        }
+        render();
+        return;
+      } catch { /* 增量失败回退全量 */ }
+    }
     const out = await api('/api/posts');
-    state.posts = out.posts;
+    state.posts = out.posts || [];
+    state.postHasMore = !!out.hasMore;
+    state.postNextBefore = out.nextBefore || null;
+    if (out.now) state.postsUpdatedAt = out.now;
     render();
+  }
+
+  /* v5.4.0（M2/P1-4）：动态分页 / 服务端搜索 / 记录本与待办的「加载更多」 */
+  let postsMoreBusy = false;
+  let recordsMoreBusy = false;
+  let todosMoreBusy = false;
+  let postSearchTimer = null;
+
+  /** 动态列表（或搜索结果）底部的「加载更多」按钮 */
+  function postsMoreHtml(q) {
+    const has = q ? !!state.postSearchHasMore : !!state.postHasMore;
+    return has ? '<div class="more-row"><button type="button" class="btn-soft btn-more" data-act="posts-more">加载更多动态</button></div>' : '';
+  }
+  function recordsMoreHtml() {
+    return state.recHasMore ? '<div class="more-row"><button type="button" class="btn-soft btn-more" data-act="records-more">加载更多记录</button></div>' : '';
+  }
+
+  /** 输入防抖后调服务端搜索（/api/posts?q= 支持分页，能搜到未加载的旧动态） */
+  function postSearchDebounced() {
+    if (postSearchTimer) clearTimeout(postSearchTimer);
+    postSearchTimer = setTimeout(() => { postSearchTimer = null; searchPostsNow(); }, 260);
+  }
+  async function searchPostsNow() {
+    const q = state.postQuery.trim();
+    if (!q) {
+      state.postSearchList = null;
+      state.postSearchHasMore = false;
+      state.postSearchNextBefore = null;
+      render();
+      return;
+    }
+    try {
+      const out = await api('/api/posts?limit=100&q=' + encodeURIComponent(q));
+      state.postSearchList = out.posts || [];
+      state.postSearchHasMore = !!out.hasMore;
+      state.postSearchNextBefore = out.nextBefore || null;
+      render();
+    } catch { /* 服务端搜索失败：退回本地过滤当前已加载的动态 */ }
+  }
+
+  /** 加载更多动态（append=false 时重取第一页）。搜索状态下追加到 postSearchList。 */
+  async function loadMorePosts(append) {
+    if (postsMoreBusy) return;
+    const q = state.postQuery.trim();
+    const wantAppend = append !== false;
+    let before = 0;
+    if (wantAppend) {
+      before = Number(q ? state.postSearchNextBefore : state.postNextBefore) || 0;
+      if (!before) return;
+    }
+    postsMoreBusy = true;
+    try {
+      let url = '/api/posts?limit=100' + (q ? '&q=' + encodeURIComponent(q) : '');
+      if (before) url += '&before=' + before;
+      const out = await api(url);
+      if (q) {
+        const prev = wantAppend && Array.isArray(state.postSearchList) ? state.postSearchList : [];
+        const seen = new Set(prev.map((p) => Number(p.id)));
+        state.postSearchList = prev.concat((out.posts || []).filter((p) => !seen.has(Number(p.id))));
+        state.postSearchHasMore = !!out.hasMore;
+        state.postSearchNextBefore = out.nextBefore || null;
+      } else {
+        const prev = wantAppend ? state.posts : [];
+        const seen = new Set(prev.map((p) => Number(p.id)));
+        state.posts = prev.concat((out.posts || []).filter((p) => !seen.has(Number(p.id))));
+        state.postHasMore = !!out.hasMore;
+        state.postNextBefore = out.nextBefore || null;
+        if (out.now && !state.postsUpdatedAt) state.postsUpdatedAt = out.now;
+      }
+      render();
+    } catch (err) { toast(err.message || '加载更多失败', 'err'); }
+    finally { postsMoreBusy = false; }
+  }
+
+  async function loadMoreRecords() {
+    if (recordsMoreBusy || !state.recHasMore) return;
+    recordsMoreBusy = true;
+    try {
+      const qs = new URLSearchParams({
+        archived: state.recShowArchived ? '1' : '0',
+        limit: '1000',
+        offset: String(state.records.length),
+      });
+      const out = await api('/api/records?' + qs.toString());
+      const seen = new Set(state.records.map((r) => Number(r.id)));
+      state.records = state.records.concat((out.records || []).filter((r) => !seen.has(Number(r.id))));
+      state.recHasMore = !!out.hasMore;
+      render();
+    } catch (err) { toast(err.message || '加载更多失败', 'err'); }
+    finally { recordsMoreBusy = false; }
+  }
+
+  async function loadMoreTodos() {
+    if (todosMoreBusy || !state.todoHasMore) return;
+    todosMoreBusy = true;
+    try {
+      const out = await api('/api/todos?limit=2000&offset=' + state.todos.length);
+      const seen = new Set(state.todos.map((t) => Number(t.id)));
+      state.todos = state.todos.concat((out.todos || []).filter((t) => !seen.has(Number(t.id))));
+      state.todoHasMore = !!out.hasMore;
+      state.todoTotal = Number(out.total) || state.todoTotal;
+      state.todoTruncated = !!state.todoHasMore;
+      render();
+    } catch (err) { toast(err.message || '加载更多失败', 'err'); }
+    finally { todosMoreBusy = false; }
   }
   function recordsLocked() {
     // 解锁凭证只在本次打开的页面会话内有效；关闭页面再打开需重新输入密码
@@ -8996,6 +9319,7 @@ return `
       // 界面上的两个页签则各自只要自己那一半。
       const out = await api('/api/records?archived=' + (state.recShowArchived ? '1' : '0'));
       state.records = out.records;
+      state.recHasMore = !!out.hasMore;
       state.recHidden = Array.isArray(out.hiddenCategories) ? out.hiddenCategories : [];
       // 当前选中的分类如果被删掉了，退回「全部」，否则列表会一直空着
       if (state.recCategory !== '全部' && state.recHidden.includes(state.recCategory)) state.recCategory = '全部';
@@ -9230,7 +9554,7 @@ return `
           ]);
           render();
         } else if (state.tab === 'calendar') await refreshTodos({ incremental: !!o.poll });
-        else if (state.tab === 'moments') await refreshPosts();
+        else if (state.tab === 'moments') await refreshPosts({ incremental: !!o.poll });
         else if (state.tab === 'records') await refreshRecords();
         else if (state.tab === 'bills') {
           /* v5.1.1：四个接口互不依赖，并行发 —— 弱网下的差距就是一个 RTT 变四个 RTT */
@@ -9248,6 +9572,7 @@ return `
           if (state.me.is_admin && stale('settings', 60000)) jobs.push(refreshSettings());
           if (stale('sys', 300000)) jobs.push(refreshSystemStatus());
           if (state.me.is_admin && stale('wecom', 300000)) jobs.push(refreshWecom());
+          if (state.me.is_admin && stale('backup', 15000)) jobs.push(refreshBackupInfo());
           if (jobs.length) await Promise.all(jobs);
           render();
         }
@@ -9390,6 +9715,13 @@ return `
     if (!state.config.allowRegister && state.config.hasUsers) {
       $('#auth-tabs').querySelector('[data-auth-tab="register"]').classList.add('hidden');
     }
+    /* v5.4.0（M2/P1-7）：登录页「X 天内免登录」按服务端 sessionTtlHours 渲染（原来写死 1 天） */
+    const ttlHint = document.getElementById('login-ttl-hint');
+    if (ttlHint) {
+      const hrs = Number(cfg && cfg.sessionTtlHours) || 24;
+      const label = hrs >= 24 && hrs % 24 === 0 ? `${hrs / 24} 天内` : `${hrs} 小时内`;
+      ttlHint.innerHTML = `登录后 <b>${label}</b>再次打开本页面无需重新登录。`;
+    }
   }
 
   async function enterApp(user) {
@@ -9404,20 +9736,80 @@ return `
        才是「应用内退一层」而不是「离开网页」（原因见 back-stack 那段注释）。 */
     if (!navDepth) pushNavState();
     try {
-      // v2.0.0：refreshPrefs 对所有人都跑 —— 「我的 → 通知设置」是全家人都有的入口，
-      // 不进这个列表的话第一次点进「我的」会看到一片「加载中」。
-      const jobs = [refreshMembers(), refreshTodos(), refreshPosts(), refreshRecords(), refreshPrefs()];
-      /* v4.15.0 需求 2：AI 参数 / 分类预算 / 记账推送都搬进了「我的」，
-         它们的取值来自 /api/bills/bootstrap，所以首屏就得拉一次，
-         否则第一次点进「我的」会看到「还没有设置预算」这种假空态。 */
-      jobs.push(refreshBills().catch(() => { /* 记账数据拉不到不该挡住整个首屏 */ }));
-      /* v6.0.1：首屏就是首页日历，当月账目聚合与选中日的明细必须跟其它数据一起到 ——
-         晚一步就是「格子里没有账目圆点、支出显示 ¥0.00」的一瞬间，很难解释。 */
-      jobs.push(refreshHomeMonth().catch(() => { /* 账目拉不到不该挡住整个首屏 */ }));
-      jobs.push(refreshHomeDay().catch(() => {}));
-      if (user.is_admin) { jobs.push(refreshSettings()); jobs.push(refreshWecom()); }
-      jobs.push(refreshSystemStatus());
-      await Promise.all(jobs);
+      /* v5.4.0（M2/P1-3）：首屏聚合 —— 进应用只发 /api/bootstrap 一个请求
+         （原来并发发 ~10 个：members / todos / posts / records / prefs / bills / homeMonth /
+         homeDay / settings / wecom / system-status）。切到其它页时仍由 syncNow 的按页分支补齐。 */
+      const boot = await api('/api/bootstrap');
+      if (boot.me) state.me = boot.me;
+      if (boot.publicSettings) {
+        state.config = Object.assign({}, state.config, boot.publicSettings);
+        setAppName(state.config.siteName || state.config.familyName || '');
+        refreshAppName();
+      }
+      applyTheme(state.me && state.me.theme);
+      const bt = boot.todos || null;
+      if (bt) {
+        state.todos = bt.todos || [];
+        state.todoCursor = bt.now || '';
+        state.todoTotal = Number(bt.total) || state.todos.length;
+        state.todoTruncated = !!bt.truncated;
+        state.todoIncCount = 0;
+      }
+      state.posts = boot.posts || [];
+      if (boot.recordsLocked) {
+        state.records = [];
+      } else {
+        state.records = boot.records || [];
+        state.recHidden = Array.isArray(boot.hiddenCategories) ? boot.hiddenCategories : [];
+        if (state.recCategory !== '全部' && state.recHidden.includes(state.recCategory)) state.recCategory = '全部';
+      }
+      state.members = boot.members || [];
+      refreshAvatarMap();
+      if (boot.prefs) {
+        state.prefs = boot.prefs.prefs || {};
+        state.prefsGlobal = boot.prefs.global || null;
+      }
+      freshAt.members = Date.now();
+      freshAt.prefs = Date.now();
+      if (boot.bills) {
+        const out = boot.bills;
+        state.billMeta = {
+          categories: out.categories || { expense: [], income: [] },
+          defaults: out.defaults || null,
+          budgets: out.budgets || [],
+          quota: out.quota || null,
+          ocrConfigured: !!out.ocrConfigured,
+          reports: out.reports || null,
+        };
+        state.billStats = out.stats || null;
+        if (Array.isArray(out.quick) && out.quick.length) state.billQuick = out.quick;
+        if (out.reports && out.reports.dailyTime) state.billDailyTime = out.reports.dailyTime;
+        loadBillDrafts();
+      }
+      if (boot.homeMonth) {
+        state.homeMonth = boot.homeMonth;
+        state.homeMonthLoaded = homeMonthKey();
+      }
+      if (boot.homeDay && boot.homeDay.date && (state.selected || todayKey()) === boot.homeDay.date) {
+        state.homeDayBills = boot.homeDay.bills || [];
+        state.homeDayLoaded = boot.homeDay.date;
+      }
+      if (state.me.is_admin) {
+        state.settings = boot.settings || null;
+        state.wecom = boot.wecom || null;
+        freshAt.settings = Date.now();
+        freshAt.wecom = Date.now();
+      }
+      state.systemStatus = boot.systemStatus || null;
+      freshAt.sys = Date.now();
+      state.backup = null;
+      /* 记账统计范围默认值（与 refreshBills 同一口径；bootstrap 的 stats 已按「本月 1 号→今天」算好） */
+      if (!state.billStatFrom && !state.billStatTo) {
+        const n0 = new Date();
+        const p0 = (x) => String(x).padStart(2, '0');
+        state.billStatFrom = `${n0.getFullYear()}-${p0(n0.getMonth() + 1)}-01`;
+        state.billStatTo = todayKey();
+      }
     } catch (err) {
       if (err.status === 401) { handleLogoutLocally(); return; }
       toast(err.message || '数据加载失败', 'err');
@@ -9427,6 +9819,8 @@ return `
     /* v4.3.3 需求 6：进主界面时先把上次没发出去的动态草稿恢复出来（并给一句提示）。
        放在 render() 之前 —— 这样首屏就是「已恢复」的样子，不会先空白再闪一下。 */
     if (restorePostDraft()) state.draftNotice = 'post';
+    /* v5.5.0（M3/P2-2）：刷新 / 分享链接按 hash 还原到对应 tab 或详情页（#/todos、#/moments/12…） */
+    applyHash();
     render();
     startPolling();
     // v5.2.3：管理员进入后，后台静默回填一次存量视频封面（一次性，失败不影响主流程）
@@ -9497,7 +9891,162 @@ return `
     state.booted = true;
   }
 
+  /* ═══ v5.5.0（M3/P2-1）：Ctrl/⌘K 命令面板 + 「/」聚焦当前页搜索 ═════════════════ */
+  /** 「/」：展开并聚焦当前 tab 的搜索框（复用 APP_SEARCH 的 flag / query / input 约定） */
+  function focusPageSearch() {
+    const cfg = APP_SEARCH[state.tab];
+    if (!cfg) return;
+    if (!state[cfg.flag] && !String(state[cfg.query] || '').trim()) {
+      state[cfg.flag] = true;
+      if (state.tab === 'bills' && !state.billSheetOpen) state.billSheetOpen = true;
+      render();
+    }
+    setTimeout(() => {
+      const inp = document.querySelector('[data-act="' + cfg.input + '"]');
+      if (inp && typeof inp.focus === 'function') inp.focus();
+    }, 30);
+  }
+
+  function commandItems() {
+    const items = [
+      { label: '日历（首页）', hint: '页面', run: () => switchTabTo('home') },
+      { label: '待办', hint: '页面', run: () => switchTabTo('calendar') },
+      { label: '动态', hint: '页面', run: () => switchTabTo('moments') },
+      { label: '记录本', hint: '页面', run: () => switchTabTo('records') },
+      { label: '记账', hint: '页面', run: () => switchTabTo('bills') },
+      { label: '我的', hint: '页面', run: () => switchTabTo('me') },
+      { label: '搜索当前页', hint: '/', run: () => focusPageSearch() },
+      { label: '新建待办', hint: '动作', run: () => { switchTabTo('calendar'); setTimeout(() => { try { openTodoForm(null); } catch { /* 忽略 */ } }, 30); } },
+      { label: '新建记录', hint: '动作', run: () => { switchTabTo('records'); setTimeout(() => { try { openRecordForm(null); } catch { /* 忽略 */ } }, 30); } },
+    ];
+    if (state.me && state.me.is_admin) {
+      items.push({ label: '数据备份 · 立即备份', hint: '我的', run: () => {
+        switchTabTo('me');
+        setTimeout(() => { const b = document.querySelector('[data-act="backup-run"]'); if (b) b.click(); }, 80);
+      } });
+    }
+    THEMES.forEach((t) => items.push({ label: '切换主题：' + THEME_META[t].name, hint: '外观', run: () => pickTheme(t) }));
+    items.push({ label: '退出登录', hint: '账号', run: () => { const b = document.querySelector('[data-act="me-logout"]'); if (b) b.click(); else switchTabTo('me'); } });
+    return items;
+  }
+
+  /** Ctrl/⌘K 命令面板（复用 openModal 的样式与焦点管理；↑↓ 选择，Enter 执行，Esc 关闭） */
+  function openCommandPalette() {
+    if (!state.me || typeof document === 'undefined') return;
+    if (document.getElementById('cmd-input')) return;   // 已经开着
+    const items = commandItems();
+    openModal({
+      title: '命令面板',
+      body: '<input type="search" id="cmd-input" class="fld-inp" placeholder="输入命令…（↑↓ 选择 · Enter 执行 · Esc 关闭）" autocomplete="off" aria-label="命令面板搜索">'
+        + '<div class="cmd-list" id="cmd-list" role="listbox" aria-label="命令列表"></div>',
+      foot: '<button type="button" class="btn-ghost" data-act="modal-close">关闭</button>',
+      onMount(layer) {
+        const inp = layer.querySelector('#cmd-input');
+        const list = layer.querySelector('#cmd-list');
+        let shown = items.slice();
+        let idx = 0;
+        const paint = () => {
+          list.innerHTML = shown.length
+            ? shown.map((it, i) => '<button type="button" class="cmd-item' + (i === idx ? ' on' : '')
+              + '" data-i="' + i + '" role="option" aria-selected="' + (i === idx) + '"><span>' + esc(it.label)
+              + '</span><em>' + esc(it.hint || '') + '</em></button>').join('')
+            : '<div class="cmd-empty">没有匹配的命令</div>';
+        };
+        const pick = (i) => {
+          const it = shown[i];
+          if (!it) return;
+          closeModal();
+          try { it.run(); } catch { /* 单个命令失败不影响面板关闭 */ }
+        };
+        const filter = () => {
+          const q = String(inp.value || '').trim().toLowerCase();
+          shown = !q ? items.slice() : items.filter((it) => (it.label + ' ' + (it.hint || '')).toLowerCase().includes(q));
+          idx = 0;
+          paint();
+        };
+        inp.addEventListener('input', filter);
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown') { e.preventDefault(); if (shown.length) { idx = (idx + 1) % shown.length; paint(); } }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); if (shown.length) { idx = (idx - 1 + shown.length) % shown.length; paint(); } }
+          else if (e.key === 'Enter') { e.preventDefault(); pick(idx); }
+        });
+        list.addEventListener('click', (e) => {
+          const b = e.target && e.target.closest ? e.target.closest('.cmd-item') : null;
+          if (b) pick(Number(b.dataset.i));
+        });
+        paint();
+        if (inp && typeof inp.focus === 'function') inp.focus();
+      },
+    });
+  }
+
+  /* ═══ v5.5.0（M3/P2-2）：hash 深链路由 ════════════════════════════
+     #/home #/todos #/moments #/moments/:id #/records #/records/:id #/bills #/me
+     · 地址栏用 replaceState 同步（不新增历史条目 —— 返回键仍走现有 popOneLayer 返回栈）；
+     · 刷新 / 分享链接：enterApp 里按 hash 还原 tab 与详情页；
+     · 手动改 hash（hashchange）时立即应用。 */
+  const HASH_TAB = { home: 'home', todos: 'calendar', moments: 'moments', records: 'records', bills: 'bills', me: 'me' };
+  const TAB_HASH = { home: 'home', calendar: 'todos', moments: 'moments', records: 'records', bills: 'bills', me: 'me' };
+
+  function hashOfState() {
+    if (!state.me) return '';
+    if (state.postViewId) return '#/moments/' + Number(state.postViewId);
+    if (recViewId != null) return '#/records/' + Number(recViewId);
+    return '#/' + (TAB_HASH[state.tab] || 'home');
+  }
+
+  function syncHash() {
+    if (typeof location === 'undefined' || !state.me) return;
+    const want = hashOfState();
+    if (!want) return;
+    if (String(location.hash || '') === want) return;
+    try { history.replaceState(history.state, '', want); } catch { /* 忽略 */ }
+  }
+
+  /** 解析当前 hash 并应用到 state；返回是否命中已知路由 */
+  function applyHash() {
+    if (typeof location === 'undefined') return false;
+    const raw = String(location.hash || '').replace(/^#\/?/, '');
+    if (!raw) return false;
+    const parts = raw.split('/').filter(Boolean);
+    const head = String(parts[0] || '').toLowerCase();
+    const tab = HASH_TAB[head];
+    if (!tab) return false;
+    state.tab = tab;
+    const id = Number(parts[1]) || 0;
+    if (tab === 'moments') state.postViewId = id > 0 ? id : 0;
+    if (tab === 'records') recViewId = id > 0 ? id : null;
+    return true;
+  }
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('hashchange', () => {
+      if (!state.me) return;
+      if (applyHash()) { render(); syncHash(); }
+    });
+  }
+
   /* ═══ 事件绑定 ═══════════════════════════════════════════ */
+
+  /* v5.4.0（M2/P1-4）：滚动到接近底部时自动加载下一页（动态 / 记录本 / 待办超上限） */
+  (function bindScrollLoadMore() {
+    const sc = $('#main');
+    if (!sc || !sc.addEventListener) return;
+    let tick = false;
+    sc.addEventListener('scroll', () => {
+      if (tick) return;
+      tick = true;
+      setTimeout(async () => {
+        tick = false;
+        if (sc.scrollTop + sc.clientHeight < sc.scrollHeight - 260) return;
+        try {
+          if (state.tab === 'moments' && (state.postQuery.trim() ? state.postSearchHasMore : state.postHasMore)) await loadMorePosts(true);
+          else if (state.tab === 'records' && state.recHasMore) await loadMoreRecords();
+          else if (state.tab === 'calendar' && state.todoHasMore) await loadMoreTodos();
+        } catch { /* loadMore* 自己会 toast */ }
+      }, 120);
+    }, { passive: true });
+  })();
 
   function onAuthTab(tab) {
     authError('');
@@ -9676,17 +10225,34 @@ return `
     } finally { btn.disabled = false; }
   });
 
-  $('#tabbar').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-tab]');
-    if (!btn) return;
-    state.tab = btn.dataset.tab;
+  /** v5.5.0（M3/P2-3）：支持 View Transitions 时把重绘包进过渡；不支持的浏览器直接执行 */
+  function withViewTransition(fn) {
+    try {
+      if (typeof document !== 'undefined' && typeof document.startViewTransition === 'function') {
+        document.startViewTransition(() => { fn(); });
+        return;
+      }
+    } catch { /* 忽略：走直接执行 */ }
+    fn();
+  }
+
+  /** v5.5.0（M3/P2-1）：切页签（tabbar 点击与命令面板共用的唯一实现） */
+  function switchTabTo(tab) {
+    if (!$('#tabbar').querySelector('[data-tab="' + tab + '"]')) return;
+    state.tab = tab;
     /* v6.0.1：离开时关掉详情页 —— 再切回来应该是列表，而不是「上次看到一半的那条」 */
     if (state.tab !== 'moments') state.postViewId = 0;
     if (state.tab !== 'records') recViewId = null;
-    render();
+    withViewTransition(() => render());
     // 点进某个版块就算「看过它了」→ 立刻灭掉它自己的红点（先本地生效，再异步落库）
     markTabSeen(state.tab);
     syncNow({ silent: true, tabSwitch: state.tab });   // v5.1.1：切页签不被 3 秒节流吞
+  }
+
+  $('#tabbar').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-tab]');
+    if (!btn) return;
+    switchTabTo(btn.dataset.tab);
   });
 
   /* v5.1.1：手动刷新是「我就要现在看到」，走 force —— 节流与「正在飞」都让路。 */
@@ -10675,7 +11241,7 @@ return `
           [pid]: Object.assign({}, state.postOpen[pid], { comments: true }),
         });
         state.postViewId = pid;
-        render();
+        withViewTransition(() => render());
         if (sc) sc.scrollTop = 0;
         break;
       }
@@ -11040,6 +11606,60 @@ return `
         break;
       }
       case 'backup-restore': $('#restore-file').click(); break;
+      /* v5.3.0（M1/P0-2 + P0-6）：落盘备份 / 校验 / 下载 / 按备份恢复 / 归档恢复 */
+      case 'backup-run': {
+        if (el.disabled) break;
+        try {
+          el.disabled = true;
+          toast('正在备份，请稍候…');
+          const out = await api('/api/backup/run', { method: 'POST', body: {} });
+          const rec = out && out.backup;
+          state.backup = null;
+          await refreshBackupInfo();
+          render();
+          toast(rec ? `备份完成（${backupFmtSize(rec.totalBytes)}）` : '备份完成', 'ok');
+        } catch (err) { toast(err.message || '备份失败', 'err'); }
+        break;
+      }
+      case 'backup-verify': {
+        const bid = String(el.dataset.id || '');
+        try {
+          const out = await api('/api/backup/verify/' + encodeURIComponent(bid), { method: 'POST', body: {} });
+          await refreshBackupInfo();
+          render();
+          toast(out && out.ok ? '校验通过：快照完整' : ('校验失败：' + ((out && out.detail) || '未知原因')), out && out.ok ? 'ok' : 'err');
+        } catch (err) { toast(err.message || '校验失败', 'err'); }
+        break;
+      }
+      case 'backup-dl-one': {
+        /* 直接让浏览器走下载地址（服务端带 Content-Disposition）—— 不经过 JS 的 Blob，大归档不占内存 */
+        const bid = String(el.dataset.id || '');
+        const a = document.createElement('a');
+        a.href = API_BASE + '/api/backup/download/' + encodeURIComponent(bid);
+        a.download = 'family-hub-backup-' + bid + '.tar';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        toast('已开始下载备份归档', 'ok');
+        break;
+      }
+      case 'backup-restore-id': {
+        const bid = String(el.dataset.id || '');
+        if (!window.confirm('恢复这份备份会用备份时的数据整体替换当前全部数据（含图片与附件），且无法撤销。\n\n确定继续吗？')) break;
+        try {
+          const out = await api('/api/backup/restore', { method: 'POST', body: { id: bid } });
+          const r = (out && out.restored) || {};
+          toast(`恢复完成：事项 ${r.todos || 0} · 动态 ${r.posts || 0} · 评论 ${r.comments || 0} · 记录 ${r.records || 0}`, 'ok');
+          window.alert('数据已恢复，需要重新登录。');
+          handleLogoutLocally();
+        } catch (err) { toast('恢复失败：' + (err.message || ''), 'err'); }
+        break;
+      }
+      case 'backup-restore-tar': $('#restore-tar-file').click(); break;
+      /* v5.4.0（M2/P1-4）：分页加载更多（动态 / 服务端搜索 / 记录本 / 待办超上限） */
+      case 'posts-more': await loadMorePosts(true); break;
+      case 'records-more': await loadMoreRecords(); break;
+      case 'todos-more-server': await loadMoreTodos(); break;
       case 'me-logout': {
         if (!window.confirm('确定退出登录吗？')) return;
         try { await api('/api/logout', { method: 'POST' }); } catch { /* 忽略 */ }
@@ -11204,7 +11824,14 @@ return `
     if (act === 'post-query') {
       syncSearchBar(el);
       state.postQuery = el.value;
+      /* v5.4.0（M2/P1-4）：清空时丢掉服务端结果；输入时防抖请求服务端搜索（可搜到更早的动态） */
+      if (!state.postQuery.trim()) {
+        state.postSearchList = null;
+        state.postSearchHasMore = false;
+        state.postSearchNextBefore = null;
+      }
       render();
+      postSearchDebounced();
       // 重新渲染后光标会丢，把焦点与光标还给搜索框，否则连打第二个字就断了
       const box = document.querySelector('[data-act="post-query"]');
       if (box && document.activeElement !== box) {
@@ -11327,6 +11954,31 @@ return `
   });
 
   document.addEventListener('keydown', (e) => {
+    /* v5.5.0（M3/P2-1）：Ctrl/⌘K 打开命令面板；「/」（非输入态）聚焦当前页搜索 */
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
+      e.preventDefault();
+      openCommandPalette();
+      return;
+    }
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tg = e.target;
+      const tag = tg && tg.tagName ? String(tg.tagName).toLowerCase() : '';
+      const editing = tag === 'input' || tag === 'textarea' || tag === 'select' || (tg && tg.isContentEditable);
+      if (!editing && state.me) { e.preventDefault(); focusPageSearch(); return; }
+    }
+    /* v5.5.0（M3/P2-1）：弹窗打开时 Tab / Shift+Tab 在弹窗内循环（焦点陷阱） */
+    if (e.key === 'Tab' && document.querySelector('#modal-layer')) {
+      const layer = document.querySelector('#modal-layer');
+      const f = $$('button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', layer);
+      if (f.length) {
+        const first = f[0];
+        const last = f[f.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey && (active === first || !layer.contains(active))) { e.preventDefault(); if (typeof last.focus === 'function') last.focus(); }
+        else if (!e.shiftKey && (active === last || !layer.contains(active))) { e.preventDefault(); if (typeof first.focus === 'function') first.focus(); }
+      }
+      return;
+    }
     // 灯箱开着时：← → 切换上/下一张（多图才生效）
     const lbEl = $('#lightbox');
     if (lbEl && lbEl.classList.contains('show')) {
@@ -11342,8 +11994,12 @@ return `
       closeModal();
       return;
     }
-    // Esc 关闭图片灯箱
-    if (e.key === 'Escape') { closeLightbox(); return; }
+    /* Esc：先关灯箱；没有灯箱则关闭弹窗（closeModal 会把三张表单落成草稿 —— 草稿保留） */
+    if (e.key === 'Escape') {
+      if (lbEl && lbEl.classList.contains('show')) { closeLightbox(); return; }
+      if (document.querySelector('#modal-layer')) { closeModal(); return; }
+      return;
+    }
     // 记录本内容区：当前行带勾选框时，回车后下一行自动生成勾选框
     if (e.target && e.target.dataset && e.target.dataset.mk === 'content' && e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
       const ta = e.target;
@@ -11785,6 +12441,28 @@ return `
         window.alert('数据已恢复，需要重新登录。');
         handleLogoutLocally();
       } catch (err) { toast('恢复失败：' + err.message, 'err'); }
+    }
+
+    if (el.id === 'restore-tar-file') {
+      const file = (el.files || [])[0];
+      el.value = '';
+      if (!file) return;
+      if (!window.confirm('恢复会用备份归档整体替换当前全部数据，且无法撤销。确定继续吗？')) return;
+      try {
+        toast('正在上传并恢复，请稍候…');
+        const res = await fetch(API_BASE + '/api/backup/restore-upload', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/x-tar' },
+          body: file,
+        });
+        let out = null;
+        try { out = await res.json(); } catch { out = null; }
+        if (!res.ok) throw new Error((out && out.error) || `恢复失败（${res.status}）`);
+        const r = (out && out.restored) || {};
+        toast(`恢复完成：事项 ${r.todos || 0} · 动态 ${r.posts || 0} · 评论 ${r.comments || 0} · 记录 ${r.records || 0}`, 'ok');
+        window.alert('数据已恢复，需要重新登录。');
+        handleLogoutLocally();
+      } catch (err) { toast('恢复失败：' + (err.message || ''), 'err'); }
     }
   });
 
@@ -12337,23 +13015,39 @@ return `
     const postId = Number(el.dataset.id);
     const target = el.dataset.target === 'comment' ? 'comment' : 'post';
     const targetId = target === 'comment' ? (Number(el.dataset.tid) || 0) : 0;
+    /* v5.5.0（M3/P2-3）：乐观更新 —— 先翻 UI（含赞过的人名单），失败回滚并 toast。
+       回包与乐观态一致时不再重绘（避免打断正在输入的评论 / 已打开的回复条）。 */
+    const p0 = state.posts.find((x) => x.id === postId);
+    if (!p0) return;
+    const myName = (state.me && state.me.display_name) || '';
+    const addMe = (arr) => (Array.isArray(arr) ? arr.slice() : []).concat(myName ? [{ name: myName, mine: true }] : []);
+    const dropMe = (arr) => (Array.isArray(arr) ? arr : []).filter((x) => !(x && x.mine));
+    const node = target === 'comment' ? (p0.comments || []).find((x) => x.id === targetId) : p0;
+    if (!node) return;
+    const snap = { likes: node.likes, likeCount: node.likeCount, liked: node.liked };
+    node.liked = !node.liked;
+    node.likes = node.liked ? addMe(node.likes) : dropMe(node.likes);
+    node.likeCount = Math.max(0, Number(node.likeCount) || 0) + (node.liked ? 1 : -1);
+    if (target !== 'comment') state.postMenu = 0;
+    render();
     try {
       const r = await api('/api/likes', { method: 'POST', body: { postId, target, targetId } });
       const p = state.posts.find((x) => x.id === postId);
       if (!p) return;
-      if (target === 'comment') {
-        const c = (p.comments || []).find((x) => x.id === targetId);
-        if (c) { c.likes = r.likes; c.likeCount = r.count; c.liked = r.liked; }
-      } else {
-        p.likes = r.likes;
-        p.likeCount = r.count;
-        p.liked = r.liked;
-        // v4.23.0：点赞是从「⋯」菜单里点的，点完把菜单收起来；
-        // 同时点赞行会因为 liked=true 自动出现（朋友圈同款反馈）
-        state.postMenu = 0;
-      }
+      const cur = target === 'comment' ? (p.comments || []).find((x) => x.id === targetId) : p;
+      if (!cur) return;
+      const beforeJson = JSON.stringify([cur.liked, cur.likeCount, cur.likes]);
+      cur.likes = r.likes;
+      cur.likeCount = r.count;
+      cur.liked = r.liked;
+      if (JSON.stringify([cur.liked, cur.likeCount, cur.likes]) !== beforeJson) render();
+    } catch (err) {
+      const p = state.posts.find((x) => x.id === postId);
+      const cur = p ? (target === 'comment' ? (p.comments || []).find((x) => x.id === targetId) : p) : null;
+      if (cur) { cur.likes = snap.likes; cur.likeCount = snap.likeCount; cur.liked = snap.liked; }
       render();
-    } catch (err) { toast(err.message, 'err'); }
+      toast((err && err.message) || '操作失败，已回滚', 'err');
+    }
   }
 
   /* ── 编辑动态（仅发布人） ───────────────────────────────
