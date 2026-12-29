@@ -312,9 +312,16 @@ function findKind(text) {
 function guessCategory(text, kind, extra, rules) {
   const s = String(text || '');
   const table = CATEGORY_KEYWORDS[kind] || {};
+  /* v5.6.3：预置分类现在允许删除。调用方传了 extra（库里的现有分类清单）时以它为准：
+     已删掉的预置分类不能再被「分类名 / 规则 / 内置关键词表」归回来，否则一句话记账
+     又会把它当未知分类自动建出来。没传 extra（纯函数单测）时保持老口径 = 全套默认分类。 */
+  const hasList = Array.isArray(extra) && extra.length > 0;
+  const allowed = (hasList ? extra : (DEFAULT_CATEGORIES[kind] || [])).map((x) => String(x || '')).filter(Boolean);
+  const fbName = kind === 'income' ? '其他收入' : '其他';
+  const fallback = hasList ? (allowed.indexOf(fbName) >= 0 ? fbName : (allowed[0] || fbName)) : fbName;
+  const ok = (name) => !hasList || allowed.indexOf(name) >= 0;
   // 先试「自带分类名」：用户自己写了分类名（含管理员新建的），最可信
-  const names = (DEFAULT_CATEGORIES[kind] || []).concat(Array.isArray(extra) ? extra : []);
-  for (const name of names) {
+  for (const name of allowed) {
     if (name && name !== '其他' && name !== '其他收入' && s.indexOf(name) >= 0) return name;
   }
   // 再试用户规则：命中越长的关键词越可信（与内置表同一套打分口径）
@@ -322,7 +329,7 @@ function guessCategory(text, kind, extra, rules) {
   let bestLen = 0;
   for (const r of (Array.isArray(rules) ? rules : [])) {
     const cat = cleanCategoryName(r && r.cat);
-    if (!cat) continue;
+    if (!cat || !ok(cat)) continue;
     for (const kw of (r && Array.isArray(r.kws) ? r.kws : [])) {
       const w = String(kw || '').trim();
       if (w && s.indexOf(w) >= 0 && w.length > bestLen) { best = cat; bestLen = w.length; }
@@ -331,11 +338,12 @@ function guessCategory(text, kind, extra, rules) {
   if (best) return best;
   // 最后按内置关键词打分（命中越长的词越可信，「水电」优先于「水」）
   for (const name of Object.keys(table)) {
+    if (!ok(name)) continue;
     for (const kw of table[name]) {
       if (kw && s.indexOf(kw) >= 0 && kw.length > bestLen) { best = name; bestLen = kw.length; }
     }
   }
-  return best || (kind === 'income' ? '其他收入' : '其他');
+  return best || fallback;
 }
 
 /* ── 用户自维护的分类规则（v4.17.0 需求 5）────────────────── */
@@ -413,6 +421,12 @@ const DAY_WORDS = [['大前天', -3], ['前天', -2], ['昨天', -1], ['昨儿',
 function findDate(text, todayKey) {
   const s = String(text || '');
   const today = /^\d{4}-\d{2}-\d{2}$/.test(String(todayKey || '')) ? String(todayKey) : '';
+  /* v5.6.0：相对天数「3天前 / 两天前 / 10天以前」—— 补记前几天的账很常用 */
+  const nDay = /(\d{1,3}|[零一二两三四五六七八九十]{1,3})\s*天\s*(?:前|以前)/.exec(s);
+  if (nDay && today) {
+    const n = /^\d+$/.test(nDay[1]) ? Number(nDay[1]) : cnToNumber(nDay[1]);
+    if (Number.isFinite(n) && n >= 0 && n <= 366) return { dateKey: shiftKey(today, -n), raw: nDay[0] };
+  }
   for (const [w, delta] of DAY_WORDS) {
     if (s.indexOf(w) >= 0 && today) return { dateKey: shiftKey(today, delta), raw: w };
   }
@@ -438,6 +452,176 @@ function shiftKey(key, days) {
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) + days * 86400000);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+}
+
+/* ── v5.6.0：时刻识别（读取时间记账）────────────────────────────
+   「今天下午3点买菜30」「昨天 12:30 午饭 25」「晚上八点半打车 18」
+   认的是「几点几分」，它有两个作用：
+     ① 把时间片段从句子里摘掉 → 时刻里的数字不会被当成金额（「3点买菜30」不会记成 3 元）；
+     ② 把时刻存进账单（spend_time），明细里能看到这一笔是几点花的。 */
+
+const PERIOD_KIND = {
+  凌晨: 'am', 早上: 'am', 早晨: 'am', 上午: 'am',
+  中午: 'noon', 下午: 'pm', 傍晚: 'pm', 晚上: 'pm', 夜里: 'pm', 夜间: 'pm',
+};
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** 把 12 小时制的小时按时段词换成 24 小时制 */
+function applyPeriod(h, period) {
+  if (period === 'pm' && h < 12) return h + 12;
+  if (period === 'noon' && h < 11) return h + 12;
+  if (period === 'am' && h === 12) return 0;
+  return h;
+}
+
+/**
+ * 从一句话里找时刻（'HH:MM'）。
+ * 支持：12:30 / 9：05 / 下午3点 / 晚上八点半 / 早上7点20分 / 3点（阿拉伯数字可裸写）。
+ * ★ 「便宜一点」「快一点」这类中文数字 + 点不当时刻：中文小时必须带时段词或「半/分/钟」。
+ * @returns {{time:string, raw:string, index:number}|null}
+ */
+function findClock(text) {
+  const s = String(text || '');
+  // ① 冒号写法：12:30 / 9：05（前面紧挨的时段词一并吞掉，如「下午 3:30」）
+  const colon = /(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|夜间)?\s*(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)/.exec(s);
+  if (colon) {
+    const h0 = Number(colon[2]);
+    const mi = Number(colon[3]);
+    if (h0 >= 0 && h0 <= 23 && mi >= 0 && mi <= 59) {
+      const period = colon[1] || '';
+      const hh = period ? applyPeriod(h0, PERIOD_KIND[period]) : h0;
+      if (hh >= 0 && hh <= 23) return { time: `${pad2(hh)}:${pad2(mi)}`, raw: colon[0].trim(), index: colon.index };
+    }
+  }
+  // ② 「X点(半|Y分|钟)?」，可带时段词
+  const re = /(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|夜间)?\s*(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*点\s*(半|\d{1,2}\s*分?|[零一二两三四五六七八九十]{1,3}\s*分?|钟)?/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const period = m[1] || '';
+    const hRaw = m[2];
+    const tailRaw = String(m[3] || '').trim();
+    const isArabic = /^\d+$/.test(hRaw);
+    // 中文数字裸写（无时段、无分钟/半/钟）几乎都是「一点 / 两点」这种数量表达，不当时刻
+    if (!period && !isArabic && !tailRaw) continue;
+    const h0 = isArabic ? Number(hRaw) : cnToNumber(hRaw);
+    if (h0 == null || !Number.isFinite(h0) || h0 < 0 || h0 > 24) continue;
+    let mi = 0;
+    if (tailRaw === '半') mi = 30;
+    else if (tailRaw && tailRaw !== '钟') {
+      const tn = tailRaw.replace(/分$/, '').trim();
+      const v = /^\d+$/.test(tn) ? Number(tn) : cnToNumber(tn);
+      if (v == null || !Number.isFinite(v) || v < 0 || v >= 60) continue;
+      mi = v;
+    }
+    const hh = applyPeriod(h0 === 24 ? 0 : h0, PERIOD_KIND[period] || '');
+    if (hh < 0 || hh > 23) continue;
+    return { time: `${pad2(hh)}:${pad2(mi)}`, raw: m[0].trim(), index: m.index };
+  }
+  return null;
+}
+
+/**
+ * 综合日期 + 时刻（替代 parseBillText 里原先只调 findDate 的部分）。
+ * @returns {{dateKey:string, time:string, dateRaw:string, timeRaw:string}}
+ */
+function findWhen(text, todayKey) {
+  const s = String(text || '');
+  const d = findDate(s, todayKey);
+  const c = findClock(s);
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(String(todayKey || '')) ? String(todayKey) : '';
+  return {
+    dateKey: d ? d.dateKey : today,
+    time: c ? c.time : '',
+    dateRaw: d ? d.raw : '',
+    timeRaw: c ? c.raw : '',
+  };
+}
+
+/* ── v5.6.0：一句话多笔记账 ──────────────────────────────────────
+   一句话里可以写多笔：「早餐 12 元，午餐 25 元，打车 30 元」「昨天买菜30；今天水果15」。
+   拆分只做**保守**判断：
+     · 先按分号 / 句号 / 换行切；
+     · 每段里只有 1 个「像金额的候选」→ 不拆（当作一笔，避免把「3 斤苹果 12 元」拆成两笔）；
+     · 有 ≥2 个强候选（带 ¥/元/块 或小数点），或候选多且有逗号/「还有」→ 按金额切段。 */
+
+/* 数字后面紧跟量词的不是金额：「2 斤」「3 个」「12 件」「3 天」 */
+const MEASURE_AFTER = /^\s*(?:个|斤|件|瓶|盒|袋|包|只|张|次|人|份|杯|箱|根|双|套|台|部|条|碗|盘|粒|颗|支|把|本|天|日|号|月|年|岁|层|楼|米|公里|克|升|顿|位|家|周|星期|小时|分钟|秒)/;
+/* 需要整体遮掉的「非金额数字」片段：日期、时刻、N天前 */
+const NON_AMOUNT_RE = /(\d{1,2}\s*[:：]\s*\d{2})|(\d{1,2}\s*[月\-/]\s*\d{1,2}\s*[日号]?)|((?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|夜间)?\s*(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*点\s*(?:半|\d{1,2}\s*分?|[零一二两三四五六七八九十]{1,3}\s*分?|钟)?)|((?:\d+|[零一二两三四五六七八九十]+)\s*天\s*(?:前|以前))/g;
+
+/** 找出句子里「可能是金额」的候选（带位置），时间 / 日期里的数字会被排除 */
+function amountTokens(text) {
+  const s = String(text || '');
+  const masks = [];
+  NON_AMOUNT_RE.lastIndex = 0;
+  let mm;
+  while ((mm = NON_AMOUNT_RE.exec(s))) masks.push([mm.index, mm.index + mm[0].length]);
+  const inMask = (a, b) => masks.some(([x, y]) => a < y && b > x);
+  const out = [];
+  AMOUNT_RE.lastIndex = 0;
+  let m;
+  while ((m = AMOUNT_RE.exec(s))) {
+    const start = m.index;
+    const end = m.index + m[0].length;
+    if (inMask(start, end)) continue;
+    const numStr = m[2].replace(/,/g, '');
+    const value = Number(numStr);
+    if (!Number.isFinite(value) || value <= 0) continue;
+    const symbol = m[1] || '';
+    const unit = m[3] || '';
+    // 量词 / 序数：2 斤、3 个、第 3 名 —— 都不是钱
+    if (!symbol && !unit && MEASURE_AFTER.test(s.slice(end, end + 4))) continue;
+    if (start > 0 && s[start - 1] === '第') continue;
+    const strong = !!(symbol || (unit && unit !== '分') || numStr.indexOf('.') >= 0);
+    out.push({ start, end, raw: m[0].trim(), value, strong });
+  }
+  return out;
+}
+
+/**
+ * 把一句话拆成多笔记账的片段。
+ * @returns {string[]} 1 条 = 单笔（与旧行为一致）；多条 = 多笔
+ */
+function splitBillItems(text) {
+  const raw = String(text == null ? '' : text).trim().slice(0, 1000);
+  if (!raw) return [];
+  // ① 明确的分隔符：分号 / 句号 / 换行
+  const parts = raw.split(/[；;。\n\r]+/).map((x) => x.trim()).filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    const toks = amountTokens(part);
+    if (toks.length <= 1) { out.push(part); continue; }
+    const strongCount = toks.filter((t) => t.strong).length;
+    /* 两个候选金额之间夹着别的话（「买菜30 打车20」）同样视为两笔 */
+    let betweenText = false;
+    for (let i = 1; i < toks.length; i += 1) {
+      if (part.slice(toks[i - 1].end, toks[i].start).trim()) betweenText = true;
+    }
+    const separated = betweenText || /[，,、]|还有|另外|以及/.test(part);
+    // 至少两个「确定是钱」的金额，或候选多且有分隔词 → 才拆；否则老实当一笔
+    if (strongCount < 2 && !(toks.length >= 2 && separated)) { out.push(part); continue; }
+    let from = 0;
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      const seg = part.slice(from, t.end).trim();
+      if (seg) out.push(seg);
+      from = t.end;
+      while (from < part.length && /[\s，,、；;]/.test(part[from])) from += 1;
+      if (i === toks.length - 1) {
+        const tail = part.slice(from).trim();
+        if (tail) out.push(tail);
+      }
+    }
+  }
+  return out.filter(Boolean);
+}
+
+/** 多笔解析：逐段调用 parseBillText（单段时与旧行为完全一致） */
+function parseBillItems(text, opts) {
+  const raw = String(text == null ? '' : text).trim().slice(0, 1000);
+  const segs = splitBillItems(raw);
+  const items = (segs.length ? segs : [raw]).filter(Boolean).map((seg) => parseBillText(seg, opts));
+  return { items, raw, count: items.length };
 }
 
 /* ── 备注：把金额、日期这些「已经抽走的信息」从句子里摘掉 ──── */
@@ -482,24 +666,25 @@ function parseBillText(text, opts) {
   const o = opts || {};
   const raw = String(text == null ? '' : text).trim().slice(0, 500);
   const today = o.todayKey || '';
-  /* ★ 先把日期片段摘掉再找金额：否则「8月3日买菜30」里会先撞上日期里的 8 和 3
-     （三个候选同分，取靠后的那个仍然可能挑中「3」）。 */
-  const d = findDate(raw, today);
-  const scan = d ? stripNote(raw, [d.raw]) : raw;
+  /* ★ 先把日期 / 时刻片段摘掉再找金额：否则「8月3日买菜30」「12:30 午饭 25」里
+     日期与时刻的数字会先撞上（同分取靠后仍可能挑中「3」「12」）。 */
+  const when = findWhen(raw, today);
+  const scan = stripNote(raw, [when.dateRaw, when.timeRaw]);
   const amount = findAmount(scan);
   if (!amount) {
-    return { ok: false, amountCents: 0, kind: 'expense', category: '其他', note: raw, dateKey: today, raw, reason: '没找到金额' };
+    return { ok: false, amountCents: 0, kind: 'expense', category: '其他', note: raw, dateKey: when.dateKey || today, time: when.time, raw, reason: '没找到金额' };
   }
   const kind = findKind(raw) || 'expense';       // 没说明就按支出算（绝大多数记账是支出）
   const category = guessCategory(raw, kind, o.extraCategories, o.rules);
-  const note = stripNote(raw, [d ? d.raw : '', amount.raw]) || category;
+  const note = stripNote(raw, [when.dateRaw, when.timeRaw, amount.raw]) || category;
   return {
     ok: true,
     amountCents: amount.cents,
     kind,
     category,
     note,
-    dateKey: d ? d.dateKey : (today || ''),
+    dateKey: when.dateKey || (today || ''),
+    time: when.time,
     raw,
     reason: '',
   };
@@ -727,7 +912,7 @@ module.exports = {
   DEFAULT_CATEGORIES, CATEGORY_KEYWORDS, CATEGORY_ALIAS, matchCategory, cleanCategoryName, parseCatRules,
   builtinRulesText,
   INCOME_WORDS, EXPENSE_WORDS,
-  cnToNumber, findAmount, findKind, findDate, guessCategory,
-  parseBillText, parseOcrText, parseOcrItems, stripNote,
+  cnToNumber, findAmount, findKind, findDate, findClock, findWhen, guessCategory,
+  parseBillText, parseBillItems, splitBillItems, parseOcrText, parseOcrItems, stripNote,
   csvCell, toCsv, fmtYuan, toCents, toYuan, shiftKey,
 };

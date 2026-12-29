@@ -342,10 +342,9 @@ CREATE TABLE IF NOT EXISTS user_prefs (
   PRIMARY KEY (user_id, key)
 );
 
--- 家庭账单（v2.0.0）：全家人的收支流水。
--- ★ 需求明确「家庭成员可查看全部家庭账单」，所以本表**没有 visibility 列**，
---   账单本身就是全家共享的内容（与 comments / post_contribs 同一套路数：
---   可见性不写在表上，就别往上套 VISIBLE 谓词）。
+-- 家庭账单（v2.0.0；v5.6.1 改为「默认只看自己的账 + 公共账本」）：每笔账都属于记账人自己。
+-- ★ 可见性不再写在账单行上：默认 user_id = 查看者才能看；
+--   管理员在 bill_ledgers 里建公共账本并设置可见成员后，账本成员的账自动汇总到公共账本。
 -- ★ 金额一律用「分」存整数：浮点数做金额加减会累积误差（0.1+0.2 !== 0.3），
 --   界面上再除以 100 显示。导出的 CSV 也按两位小数输出。
 -- spent_on：这笔账算在哪一天（按家里人看到的墙上日期，YYYY-MM-DD），
@@ -361,6 +360,8 @@ CREATE TABLE IF NOT EXISTS bills (
   source       TEXT    NOT NULL DEFAULT 'text' CHECK (source IN ('text','ocr')),
   raw          TEXT    NOT NULL DEFAULT '',               -- 用户原话 / OCR 原文，便于追溯
   spent_on     TEXT    NOT NULL DEFAULT '',               -- YYYY-MM-DD
+  -- v5.6.0：从一句话里读到的时刻（HH:MM）；没提到时刻就是空串
+  spent_time   TEXT    NOT NULL DEFAULT '',
   -- platform（v4.0.0）：交易平台（支付宝/微信/银行卡…）。AI 提取字段之一，
   --   老库由 db.js 的 migrate() 补列（ALTER TABLE ... ADD COLUMN，幂等）。
   platform     TEXT    NOT NULL DEFAULT '',
@@ -406,6 +407,19 @@ CREATE TABLE IF NOT EXISTS bill_budgets (
   amount_cents INTEGER NOT NULL DEFAULT 0
 );
 
+-- 公共账本（v5.6.1）：管理员可建多个账本并设置「可见人员」。
+--   · owner_id 是创建它的管理员，管理员自动接入每个公共账本；
+--   · visible_to 存 ",2,3,"（成员的 id 名单）；
+--   · 成员记的全部账自动汇总到该账本，成员也能查看该账本（按账本动态查询，不逐笔打标记）。
+CREATE TABLE IF NOT EXISTS bill_ledgers (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT    NOT NULL,
+  owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  visible_to TEXT    NOT NULL DEFAULT '',
+  created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
 -- 记账聊天记录（v2.0.0）：★ v4.0.0 起聊天内容**不再写库**，只存浏览器本地缓存且仅保留当日
 --   （需求 1：聊天是过程性内容，不值得永久落库）。表保留是为了不丢历史数据、备份格式不变。
 CREATE TABLE IF NOT EXISTS bill_chat (
@@ -431,6 +445,7 @@ CREATE INDEX IF NOT EXISTS idx_bills_user    ON bills (user_id, spent_on DESC);
 --   2 万条时统计聚合从 ~22ms 降到个位数毫秒（见 _verify/_bench-bills.js）。
 CREATE INDEX IF NOT EXISTS idx_bills_kind_spent ON bills (kind, spent_on);
 CREATE INDEX IF NOT EXISTS idx_bill_chat     ON bill_chat (user_id, id);
+CREATE INDEX IF NOT EXISTS idx_bills_owner   ON bills (user_id, kind, spent_on);
 CREATE INDEX IF NOT EXISTS idx_ai_logs_at    ON ai_logs (created_at DESC);
 
 -- ─────────────────────────────────────────────────────────────

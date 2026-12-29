@@ -609,6 +609,13 @@ function migrate() {
     engine.exec("ALTER TABLE bills ADD COLUMN source_channel TEXT NOT NULL DEFAULT ''");
     done.push('bills.source_channel');
   }
+  /* v5.6.1：记账改为默认只看自己的账 + 公共账本；旧 visibility / visible_to 列废弃不用
+     （老库里留着无害，新库 schema.sql 不再建这两列；bill_ledgers 由 schema.sql 幂等创建）。
+     v5.6.0：一句话记账读到的时刻（HH:MM，空串 = 没指定） */
+  if (!columnExists('bills', 'spent_time')) {
+    engine.exec("ALTER TABLE bills ADD COLUMN spent_time TEXT NOT NULL DEFAULT ''");
+    done.push('bills.spent_time');
+  }
   if (!columnExists('mail_outbox', 'channel')) {
     engine.exec("ALTER TABLE mail_outbox ADD COLUMN channel TEXT NOT NULL DEFAULT ''");
     done.push('mail_outbox.channel');
@@ -828,7 +835,7 @@ const db = {
  *   在升级瞬间「自己改了名」；新键则保证老库升级后依然是「我们一家」，要改得管理员显式去改。
  */
 function applyDbSettings() {
-  const KEYS = ['allow_register', 'session_ttl_hours', 'site_name',
+  const KEYS = ['allow_register', 'session_ttl_hours', 'site_name', 'site_url',
     'upload_video_max_mb', 'upload_image_max_mb', 'upload_file_max_mb',
     'push_mail_enabled', 'push_wecom_enabled',
     /* v4.24.0 需求 2：飞书 / 钉钉的家庭级总开关也随库恢复（重启后不丢勾选状态） */
@@ -866,6 +873,9 @@ function applyDbSettings() {
       // 空串 / 只剩控制字符 = 没有自定义名称 → 保持出厂默认值
       const name = config.normalizeSiteName(r.value);
       if (name) config.siteName = name;
+    } else if (r.key === 'site_url') {
+      // v5.6.2：站点访问地址（推送消息里的链接前缀）；空串 = 不配置
+      config.siteUrl = config.normalizeSiteUrl(r.value) || '';
     }
   }
 }
@@ -906,6 +916,7 @@ const BACKUP_TABLES = [
   ['bills', 'id'],
   ['bill_categories', 'kind, sort, id'],
   ['bill_budgets', 'category'],
+  ['bill_ledgers', 'id'],
   ['bill_chat', 'id'],
   ['ocr_usage', 'month'],
   ['ai_logs', 'id'],
@@ -1091,6 +1102,7 @@ function importTables(tables, opts) {
         // v2.0.0：账单类表都指向 users，必须比 users 先清
         db.exec('DELETE FROM bill_chat');
         db.exec('DELETE FROM bills');
+        db.exec('DELETE FROM bill_ledgers');
         db.exec('DELETE FROM bill_budgets');
         db.exec('DELETE FROM bill_categories');
         db.exec('DELETE FROM ocr_usage');
@@ -1133,6 +1145,7 @@ function importTables(tables, opts) {
     records: countOf('records'),
     post_contribs: countOf('post_contribs'),
     bills: countOf('bills'),
+    bill_ledgers: countOf('bill_ledgers'),
     bill_chat: countOf('bill_chat'),
     uploads: uploadCount,
   };

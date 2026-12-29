@@ -27,6 +27,8 @@ const outbox = require('./outbox');
 /* v4.21.0 需求 1：内容变更通知的标题与正文改成家庭级可配置模板。
    msgTpl 只依赖 db / config → 不会与 reminders / notify 成环。 */
 const msgTpl = require('./msgTpl');
+/* v5.6.2：推送消息里的页面链接（站点访问地址 + /#/路由） */
+const sitelink = require('./sitelink');
 
 const NOUN = { todo: '待办事项', post: '图文动态', record: '重点记录', comment: '动态' };
 
@@ -173,6 +175,16 @@ function clip(text, max) {
   return s.length > max ? s.slice(0, max) + '…' : s;
 }
 
+/** 这条通知对应的页面链接（v5.6.2）：评论指向所属动态，其余按条目 id 指到对应页面 */
+function linkOf(ev) {
+  const id = Number((ev && (ev.targetId || ev.id)) || 0);
+  if (!ev) return '';
+  if (ev.kind === 'todo') return sitelink.todos(id);
+  if (ev.kind === 'record') return sitelink.records(id);
+  if (ev.kind === 'post' || ev.kind === 'comment') return sitelink.moments(id);
+  return sitelink.home();
+}
+
 /** 内容变更通知的模板变量（v4.21.0 需求 1：文案可配置，这里是唯一取数口） */
 function changeVars(ev) {
   const who = `${ev.actor} ${verbOf(ev.action, ev.kind)}${nounOf(ev.kind)}`;
@@ -184,6 +196,7 @@ function changeVars(ev) {
     操作人: String(ev.actor || ''),
     动作: verbOf(ev.action, ev.kind),
     对象: nounOf(ev.kind),
+    链接: linkOf(ev),
   };
 }
 
@@ -215,6 +228,7 @@ function buildHtml(ev) {
     badge: `${KIND_LABEL[ev.kind] || '家庭内容'} · ${config.siteName}`,
     intro: '家里有人更新了设为「全家共享」的内容。',
     rows,
+    link: linkOf(ev),
     kind: kindKey,
     footnote: '你收到这封邮件，是因为你在这个家庭空间里配置了收件邮箱。',
   });
@@ -348,6 +362,7 @@ function sendOne(ev, cfg, targets) {
   const shown = {
     actor: actorName, kind: ev.kind, action: ev.action,
     title: clip(ev.title, 60), detail: clip(ev.detail, 400),
+    id: ev.id, targetId: ev.targetId,
   };
   const msg = buildMessage(shown);
   dispatch(targets, msg.subject, msg.text, msg.html, cfg);
@@ -361,7 +376,7 @@ function digestVars(items) {
     lines.push(`${i + 1}. ${it.actorName} ${verbOf(it.action, it.kind)}${nounOf(it.kind)}${it.title ? '：' + it.title : ''}`);
     if (it.detail) lines.push(`   ${it.detail}`);
   });
-  return { 站名: config.siteName, 条数: String(items.length), 明细: lines.join('\n') };
+  return { 站名: config.siteName, 条数: String(items.length), 明细: lines.join('\n'), 链接: sitelink.home() };
 }
 
 /** 多条的汇总正文（汇总模式下到点合并成一封，避免早上八点同时轰出十几封） */
@@ -389,6 +404,7 @@ function buildDigestHtml(items) {
       label: `${it.actorName} ${verbOf(it.action, it.kind)}${nounOf(it.kind)}`,
       value: [it.title, it.detail].filter(Boolean).join(' · ') || '（无详情）',
     })),
+    link: sitelink.home(),
     kind: 'post',
     footnote: '你收到这封邮件，是因为你在这个家庭空间里配置了收件邮箱。',
   });
@@ -471,6 +487,7 @@ function changed(ev) {
     const shown = {
       actor: actorName, kind: ev.kind, action: ev.action,
       title: clip(ev.title, 60), detail: clip(ev.detail, 400),
+      id: ev.id, targetId: ev.targetId,
     };
     const stillQuiet = [];
     for (const t of targets) {

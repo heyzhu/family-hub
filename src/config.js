@@ -36,6 +36,20 @@ const abs = (p) => (path.isAbsolute(p) ? p : path.resolve(ROOT, p));
 const DEFAULT_SITE_NAME = '我们一家';
 /** 站点名称长度上限。顶栏是按「4 个字」的宽度排版算过预算的，放开了会撑破标题栏。 */
 const SITE_NAME_MAX = 20;
+/** 站点访问地址长度上限（v5.6.2：推送消息里的链接以此拼绝对地址）。 */
+const SITE_URL_MAX = 200;
+
+/**
+ * 清洗「站点访问地址」：去控制字符 / 首尾空白、截断、去掉尾部斜杠。
+ * 是否合法的 http(s) 地址在保存时单独校验（见 api.saveSettings）；
+ * 这里只做清洗，启动时从库里读回也走同一套口径，不会出现「保存拦住了、重启又生效」。
+ */
+function normalizeSiteUrl(v) {
+  let s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!s) return '';
+  if (s.length > SITE_URL_MAX) s = s.slice(0, SITE_URL_MAX).trim();
+  return s.replace(/\/+$/, '');
+}
 
 /**
  * 清洗站点名称：去掉控制字符（换行/制表等会把页面标题和邮件标题撑成多行）、
@@ -143,6 +157,13 @@ module.exports = {
   siteName: DEFAULT_SITE_NAME,
   siteNameMax: SITE_NAME_MAX,
   normalizeSiteName,
+  /* v5.6.2：站点访问地址（如 https://nas.example.com:5666/app/familyhub）——
+     推送消息里的链接（{{链接}}）以它为前缀拼「站点地址 + /#/页面」。
+     为空 = 推送不带链接（模板里 {{链接}} 那一行自动隐藏）。
+     运行时可变字段：saveSettings 与 applyDbSettings 都会更新它。 */
+  siteUrl: '',
+  siteUrlMax: SITE_URL_MAX,
+  normalizeSiteUrl,
   // v4.3.2：飞牛统一网关接入（**默认关闭，不影响任何既有部署**）。
   //   basePath   路径前缀。网关把应用挂在 /app/<appname>，转发时**保留**前缀，
   //              由应用自己剥离。为空串时行为与旧版完全一致。

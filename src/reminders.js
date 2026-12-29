@@ -37,6 +37,8 @@ const outbox = require('./outbox');
 /* v4.21.0 需求 1：提醒文案改成家庭级可配置模板（待办提醒 / 记录本提醒）。
    msgTpl 只依赖 db / config，不反向 require 本模块 → 不成环。 */
 const msgTpl = require('./msgTpl');
+/* v5.6.2：推送消息里的页面链接（站点访问地址 + /#/路由） */
+const sitelink = require('./sitelink');
 
 const SETTINGS_DEFAULTS = {
   remind_enabled: '1',
@@ -301,7 +303,7 @@ const ACCENTS = {
  * 统一邮件版式。所有通知类邮件都走这里，改一次全站生效。
  * @param {{heading:string, badge?:string, intro?:string,
  *          rows?:Array<{label:string,value:string,strong?:boolean}>,
- *          quote?:{label:string,text:string},
+ *          quote?:{label:string,text:string}, link?:string,
  *          footnote?:string, kind?:string}} o
  */
 function mailLayout(o) {
@@ -315,6 +317,10 @@ function mailLayout(o) {
               </tr>`).join('');
   const quote = o.quote
     ? `<div style="margin:14px 0 0;padding:11px 13px;background:#fbf9f7;border-left:3px solid ${accent.bar};border-radius:0 8px 8px 0;color:#4a443e;font-size:14px;white-space:pre-wrap;word-break:break-word">${escapeHtml(o.quote.text)}</div>`
+    : '';
+  /* v5.6.2：推送里带页面链接（对应条目 / 页面；没配站点访问地址时不渲染） */
+  const link = o.link
+    ? `<div style="margin:16px 0 0"><a href="${escapeHtml(o.link)}" style="display:inline-block;padding:9px 16px;border-radius:999px;background:${accent.bar};color:#ffffff;font-size:13.5px;line-height:1.4;text-decoration:none">打开查看 ›</a></div>`
     : '';
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(o.heading)}</title></head>
@@ -331,6 +337,7 @@ function mailLayout(o) {
         ${o.intro ? `<p style="margin:0 0 6px;color:#6b625a;font-size:13.5px;line-height:1.65">${escapeHtml(o.intro)}</p>` : ''}
         ${rowHtml ? `<table style="width:100%;border-collapse:collapse;margin-top:6px">${rowHtml}</table>` : ''}
         ${quote}
+        ${link}
       </div>
       <div style="padding:13px 20px;background:#fbf9f7;border-top:1px solid #e9e3db;color:#9a9088;font-size:12px;line-height:1.6">
         ${o.footnote ? `${escapeHtml(o.footnote)}<br>` : ''}本邮件由「${family}」自动发送，请勿回复。
@@ -381,6 +388,8 @@ function todoTemplateVars(t, occKey, cfg, advIn) {
     参与人: participants.join('、'),
     /* v6.0.5：重要程度已从表单下线，推送里也不再出现这一行。 */
     备注: t.note || '',
+    /* v5.6.2：打开这条待办的深链（站点访问地址没配时为空串 → 模板整行隐藏） */
+    链接: sitelink.todos(t.id),
   };
 }
 
@@ -421,6 +430,7 @@ function todoMailLayoutHtml(t, occKey, cfg, advIn) {
     badge,
     intro: '你参与的待办事项到时间了。',
     rows,
+    link: sitelink.todos(t.id),
     kind: 'todo',
     footnote: '',
   });
@@ -722,6 +732,7 @@ async function runRecordScan(now = new Date()) {
       站名: config.siteName,
       标题: String(r.title || ''),
       进度: open + doneN > 0 ? `清单进度：还有 ${open} 项没勾（已完成 ${doneN} 项）。` : '',
+      链接: sitelink.records(r.id),
     };
     const rendered = msgTpl.render('record_remind', vars);
     const customHtml = msgTpl.htmlFor('record_remind', vars, {
@@ -735,6 +746,7 @@ async function runRecordScan(now = new Date()) {
       badge: String(r.title || ''),
       intro: `你存下的这条记录，按你设的时间提醒一下。${open + doneN > 0 ? `清单还有 ${open} 项没勾。` : ''}`,
       rows: [{ label: '标题', value: String(r.title || '') }],
+      link: sitelink.records(r.id),
       kind: 'todo',
       footnote: '你收到这封提醒，是因为你在记录本里为这条记录打开了提醒。',
     });

@@ -634,6 +634,25 @@ function contentRowsOf(content) {
   });
 }
 
+/**
+ * v5.6.2：记录本正文 → 待办备注。
+ * 「有选择框且已勾选完成（☑）的内容不需要加载到待办的备注」—— 逐行过滤掉已勾选行；
+ * 其余（普通文本 / 未勾选的 ☐ 清单项）保留；压缩多余空行并截到 500 字。
+ * 前端拼备注（applyTodoRecord）与记录更新后回写待办（records.update）共用同一口径。
+ */
+function todoNoteFromRecord(content) {
+  const lines = String(content == null ? '' : content).replace(/\r\n?/g, '\n').split('\n');
+  const kept = [];
+  for (const raw of lines) {
+    const line = raw.replace(/[ \t]+$/, '');
+    if (/^\s*☑/.test(line)) continue;       // 已勾选的清单项不进备注
+    kept.push(line);
+    if (kept.length >= 80) break;
+  }
+  let text = kept.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+  return text.length > 500 ? text.slice(0, 499) + '…' : text;
+}
+
 /** 附件列表：只回传结构正确的项，脏数据直接丢掉，前端不必再防一遍 */
 function parseAttachmentList(raw) {
   return parseJsonArray(raw)
@@ -1186,8 +1205,13 @@ const todos = {
       visibility = pickVisibility(b.visibility);
       visibleTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
     } else if (wantVisTo !== undefined) {
-      if (row.user_id !== me.id) throw fail('只有创建者可以修改可见范围', 403);
-      visibleTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
+      /* v5.6.0：把当前名单原样回传不算「改可见范围」（老前端编辑时总会把它带上）。
+         只有目标值与库里不同才要求创建者权限 —— 否则家人连改标题 / 正文都会被 403 挡掉。 */
+      const nextTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
+      if (nextTo !== String(row.visible_to || '')) {
+        if (row.user_id !== me.id) throw fail('只有创建者可以修改可见范围', 403);
+        visibleTo = nextTo;
+      }
     }
 
     const date = b.date == null ? (row.todo_date || '') : optDate(b.date, '日期');
@@ -1629,7 +1653,8 @@ const comments = {
     const comment = shapeComment(db.get('SELECT * FROM comments WHERE id = ?', [res.lastInsertRowid]), me);
     // 评论也算「更新了全家共享的内容」——通知除作者外的家人
     notify.changed({
-      actor: me, kind: 'comment', action: 'create', visibility: post.visibility, visibleTo: post.visible_to, id: comment.id,
+      actor: me, kind: 'comment', action: 'create', visibility: post.visibility, visibleTo: post.visible_to,
+      id: comment.id, targetId: post.id,
       title: post.content,
       // v4.3.3：邮件里要能看出这是「回复某人」的评论，而不是一句没头没尾的话
       detail: replyToName ? `回复 ${replyToName}：${content}` : content,
@@ -2000,8 +2025,13 @@ const records = {
       visibility = pickVisibility(b.visibility);
       visibleTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
     } else if (wantVisTo !== undefined) {
-      if (row.user_id !== me.id) throw fail('只有创建者可以修改可见范围', 403);
-      visibleTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
+      /* v5.6.0：把当前名单原样回传不算「改可见范围」（老前端编辑时总会把它带上）。
+         只有目标值与库里不同才要求创建者权限 —— 否则家人连改标题 / 正文都会被 403 挡掉。 */
+      const nextTo = visibility === 'private' ? normVisibleTo(wantVisTo, row.user_id) : '';
+      if (nextTo !== String(row.visible_to || '')) {
+        if (row.user_id !== me.id) throw fail('只有创建者可以修改可见范围', 403);
+        visibleTo = nextTo;
+      }
     }
 
     const newContent = b.content == null ? row.content : str(b.content, 20000, '内容');
@@ -2033,9 +2063,26 @@ const records = {
     );
     const record = shapeRecord(db.get('SELECT * FROM records WHERE id = ?', [id]), me);
     mediafiles.assignContent('record', record.id, row.user_id, { images: record.images, attachments: record.attachments });
+    /* v5.6.2：记录本内容更新 → 由这条记录创建的待办（record_id）同步更新标题与备注。
+       备注同样过滤掉已勾选（☑）的清单项。同步失败不影响记录本身保存。 */
+    if (String(row.title || '') !== String(record.title || '')
+      || String(row.content || '') !== String(record.content || '')) {
+      try {
+        const linked = db.all('SELECT id FROM todos WHERE record_id = ?', [record.id]);
+        if (linked.length) {
+          db.run('UPDATE todos SET title = ?, note = ?, updated_at = ? WHERE record_id = ?',
+            [record.title, todoNoteFromRecord(record.content), nowIso(), record.id]);
+        }
+      } catch { /* 忽略：待办同步是附带动作 */ }
+    }
     // 只「归档/取消归档/置顶」不算内容变更，不打扰家人（与待办勾选完成同理）
-    const CONTENT_FIELDS = ['title', 'content', 'category', 'images', 'attachments', 'visibility', 'visibleTo'];
-    if (CONTENT_FIELDS.some((k) => b[k] != null)) {
+    /* v5.6.0：改成比对「更新前后的真实值」—— 旧版只看请求里带没带字段，
+       原样保存一次也会发「内容变更」推送，家人收到通知却发现什么都没变。 */
+    const freshRow = db.get('SELECT * FROM records WHERE id = ?', [id]);
+    const REC_CONTENT_COLS = ['title', 'content', 'category', 'images', 'attachments', 'visibility', 'visible_to'];
+    const changed = REC_CONTENT_COLS.some((k) => String(row[k] == null ? '' : row[k])
+      !== String(freshRow[k] == null ? '' : freshRow[k]));
+    if (changed) {
       notify.changed({ actor: me, kind: 'record', action: 'update', visibility: record.visibility, visibleTo, id: record.id, title: record.title, detail: '' });
     }
     return record;
@@ -2663,6 +2710,9 @@ function getSettings() {
     siteNameMax: config.siteNameMax,
     siteNameCustom: config.siteName !== config.defaultSiteName,
     familyName: config.siteName,
+    /* v5.6.2：站点访问地址（推送消息里的链接前缀；空串 = 推送不带链接） */
+    siteUrl: config.siteUrl,
+    siteUrlMax: config.siteUrlMax,
     allowRegister: !!config.allowRegister,
     sessionTtlHours: config.sessionTtlHours,
     // v4.10.0：视频上传上限（后台可配，5-500MB），家庭设置页直接改
@@ -2749,6 +2799,16 @@ function saveSettings(b) {
     // 这样「默认值」永远只有一个来源（config.defaultSiteName），以后改默认值也能跟着走。
     put('site_name', name);
     config.siteName = name || config.defaultSiteName;
+  }
+  /* v5.6.2：站点访问地址。空串 = 清除（推送不带链接）；非空必须是 http(s) 地址。 */
+  if (b.siteUrl != null) {
+    const raw = String(b.siteUrl).trim();
+    const url = config.normalizeSiteUrl(raw);
+    if (url && !/^https?:\/\/[^\s/?#]+(?:[/?#][^\s]*)?$/i.test(url)) {
+      throw fail('站点访问地址需以 http:// 或 https:// 开头（例：https://nas.example.com:5666/app/familyhub）');
+    }
+    put('site_url', url);
+    config.siteUrl = url;
   }
   if (b.allowRegister != null) {
     const on = !!b.allowRegister;
@@ -4106,6 +4166,8 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       // familyName 是旧字段名，保留是为了让仍读它的老页面不至于变成空白。
       siteName: config.siteName,
       familyName: config.siteName,
+      /* v5.6.2：站点访问地址（推送链接前缀；非敏感，登录页也可用来预填） */
+      siteUrl: config.siteUrl,
       allowRegister: config.allowRegister,
       /* v5.4.0（M2/P1-7）：登录页「X 天内免登录」要按它渲染（非敏感） */
       sessionTtlHours: config.sessionTtlHours,
@@ -4244,6 +4306,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     const todayStr = reminders.wallDateKey(new Date(), rs.tzOffsetMinutes);
     const pub = {
       siteName: config.siteName, defaultSiteName: config.defaultSiteName, siteNameMax: config.siteNameMax,
+      siteUrl: config.siteUrl,
       allowRegister: !!config.allowRegister, sessionTtlHours: config.sessionTtlHours,
       imageMaxMb: config.imageMaxMb, fileMaxMb: config.fileMaxMb, videoMaxMb: config.videoMaxMb,
       maxUploadMb: config.imageMaxMb, maxFileMb: config.fileMaxMb,
@@ -4271,16 +4334,19 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
         quota: ocr.usageInfo(),
         ocrConfigured: ocr.aiReady(),
         stats: bills.stats(me, { from: monthStart, to: todayStr }),
+        /* v5.6.2：公共账本清单（含 memberIds）随首屏下发，明细抽屉的「按人筛选」才能立刻用 */
+        ledgers: bills.listLedgers(me),
         reports: me.is_admin ? billReportsPayload() : null,
       };
     } catch (err) {
       billBoot = null;
     }
 
+    /* v5.6.2：首页日历与当日账目按「自己 + 所在公共账本全部成员」口径（没加入账本时就是自己） */
     let homeMonth = null;
-    try { homeMonth = bills.calendar(me, ''); } catch { homeMonth = null; }
+    try { homeMonth = bills.calendar(me, '', null, { visible: true }); } catch { homeMonth = null; }
     let homeDayBills = [];
-    try { homeDayBills = bills.list(me, { from: todayStr, to: todayStr, limit: 50 }) || []; } catch { homeDayBills = []; }
+    try { homeDayBills = bills.list(me, { from: todayStr, to: todayStr, limit: 200, scope: 'visible' }) || []; } catch { homeDayBills = []; }
 
     let lastBackup = null;
     if (me.is_admin) {
@@ -4768,6 +4834,8 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
           dateKey: query.get('dateKey'), month: query.get('month'),
           from: query.get('from'), to: query.get('to'),
         }),
+        /* v5.6.1：当前用户看得到的公共账本（管理员看全部；成员只看含自己的） */
+        ledgers: bills.listLedgers(me),
         // 报表配置只有管理员需要看到（非管理员只是收件人，看推送时间没意义）
         reports: me.is_admin ? billReportsPayload() : null,
       } };
@@ -4790,7 +4858,29 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     /* — v4.9.0 需求 2：记账日历（按天聚合，整月一次拉回） —
        口径与明细列表一致：只看支出、全家共享。month 留空 = 今天所在月。 */
     if (second === 'calendar' && is('GET')) {
-      return { status: 200, json: bills.calendar(me, query.get('month')) };
+      /* v5.6.2：scope=visible → 自己 + 所在公共账本全部成员（首页日历） */
+      return { status: 200, json: bills.calendar(me, query.get('month'), query.get('ledgerId'), { visible: query.get('scope') === 'visible' }) };
+    }
+
+    /* — v5.6.1：公共账本（管理员可建多个、每个可设可见成员） —
+       GET    /api/bills/ledgers          我能看到的公共账本
+       POST   /api/bills/ledgers          新建（管理员）
+       PATCH  /api/bills/ledgers/<id>     改名 / 改可见人员（管理员）
+       DELETE /api/bills/ledgers/<id>     删除（管理员） */
+    if (second === 'ledgers') {
+      if (is('GET') && !third) return { status: 200, json: { ledgers: bills.listLedgers(me) } };
+      if (is('POST') && !third) {
+        if (!me.is_admin) throw fail('只有管理员可以建立公共账本', 403);
+        return { status: 201, json: { ledger: bills.createLedger(me, body || {}) } };
+      }
+      if (is('PATCH') && third) {
+        if (!me.is_admin) throw fail('只有管理员可以修改公共账本', 403);
+        return { status: 200, json: { ledger: bills.updateLedger(me, idOf(third), body || {}) } };
+      }
+      if (is('DELETE') && third) {
+        if (!me.is_admin) throw fail('只有管理员可以删除公共账本', 403);
+        return { status: 200, json: bills.removeLedger(me, idOf(third)) };
+      }
     }
 
     /* — v4.9.0 需求 1：微信记账草稿箱（服务端） —
@@ -4827,7 +4917,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
     if (second === 'chat') {
       if (is('GET')) return { status: 200, json: { chat: bills.chatList(me, query.get('limit')) } };
       if (is('POST')) {
-        const text = String((body || {}).text || '').trim().slice(0, 200);
+        const text = String((body || {}).text || '').trim().slice(0, 1000);
         if (!text) throw fail('请先输入一句话，比如「今天买菜 30 元」');
         // ★ 解析失败也是 201：这是一次成功的「对话」，只是没提取到金额。
         //   返回 400 会让前端把「没听懂」当成接口故障去弹错误提示。
@@ -4854,6 +4944,12 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       }
     }
 
+    /* — v5.6.3：管理员一键分析近 180 天账单（未使用分类 + 「其他」里重复出现的备注） — */
+    if (is('GET') && second === 'insight') {
+      if (!me.is_admin) throw fail('只有管理员可以分析账单分类', 403);
+      return { status: 200, json: bills.analyzeCategories({ days: query.get('days') }) };
+    }
+
     /* — 月度预算：读全家可见，改只有管理员 — */
     if (second === 'budgets') {
       if (is('GET')) return { status: 200, json: { budgets: bills.listBudgets() } };
@@ -4864,12 +4960,11 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
       }
     }
 
-    /* — CSV 导出（自选时间范围 + 本人/全家两个维度） — */
+    /* — CSV 导出（自选时间范围 + 我的 / 某个公共账本） — */
     if (is('GET') && second === 'export.csv') {
       const from = String(query.get('from') || '').slice(0, 10);
       const to = String(query.get('to') || '').slice(0, 10);
-      const scope = query.get('scope') === 'mine' ? 'mine' : 'all';
-      const csv = bills.exportCsv(me, { from, to, scope, kind: query.get('kind') });
+      const csv = bills.exportCsv(me, { from, to, ledgerId: query.get('ledgerId'), kind: query.get('kind') });
       // 文件名只留 ASCII：避免个别浏览器把 Content-Disposition 里的中文显示成乱码，
       // 用户拿到一个「%E8%B4%A6%E5%8D%95.csv」这样的名字。
       const stamp = [from || 'all', to || new Date().toISOString().slice(0, 10)].join('_');
@@ -4935,15 +5030,21 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
 
     /* — 账单增删改查 — */
     if (is('GET') && !second) {
-      return { status: 200, json: { bills: bills.list(me, {
+      /* v5.6.2：新增 userId（按人筛选）与合计 totalCents / count（不受 limit 截断） */
+      const opt = {
+        ledgerId: query.get('ledgerId'),
         scope: query.get('scope'),
         kind: query.get('kind'),
         category: query.get('category'),
+        userId: query.get('userId'),
         from: query.get('from'),
         to: query.get('to'),
         q: query.get('q'),
         limit: query.get('limit'),
-      }) } };
+      };
+      const list = bills.list(me, opt);
+      const tot = bills.total(me, opt);
+      return { status: 200, json: { bills: list, totalCents: tot.totalCents, count: tot.count } };
     }
     // 手动表单记账 / OCR 确认后入库：两条路径都落到这里
     if (is('POST') && !second) {
@@ -4959,7 +5060,7 @@ async function handle({ method, pathname, query, body, me, token, headers, recor
         raw: b.raw,
         spentOn: b.spentOn || b.dateKey,
       });
-      const alert = bills.checkBudget(row);
+      const alert = bills.checkBudget(row, me);
       /* v4.3.2 需求 1：入库后比一次「有没有高度相似的旧账」，命中就随响应把那条带回去，
          由前端给一句「可能存在重复入账」的提示 + 一键撤销。
          提示式而非拦截式：这条路径同时服务手动表单与 OCR 确认入账，

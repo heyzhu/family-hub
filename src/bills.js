@@ -22,6 +22,8 @@ const config = require('./config');
 const { db } = require('./db');
 const reminders = require('./reminders');
 const mailer = require('./mailer');
+/* v5.6.2：推送消息里的页面链接（站点访问地址 + /#/路由） */
+const sitelink = require('./sitelink');
 const parse = require('./billparse');
 /* v4.5.0 需求 5：日报 / 月报同时推一份到企业微信自建应用。
    ★ 单向依赖（bills → wecom）：wecom 里绝不能 require bills，否则成环。 */
@@ -41,6 +43,132 @@ const msgTpl = require('./msgTpl');
 /* v4.28.0：日报的待办预告要展开重复事项的落点 —— 与日历、提醒调度共用 repeat.js，
    不在这里再写一份「什么时候该出现」的规则（repeat.js 零依赖，不会成环）。 */
 const Repeat = require('../public/repeat.js');
+
+/* ═══ v5.6.1：默认只看自己的账 + 管理员可建多个公共账本 ═══════════
+   · 每个人（含管理员）默认只看到自己记的账（user_id = 自己）；
+   · 管理员可以建多个公共账本（bill_ledgers），每个账本可设「可见人员」；
+   · 管理员自动接入每个公共账本：管理员的账自动进公共账本，管理员也能看所有账本；
+   · 被设为可见的成员：他记的全部账自动接入该公共账本，他也能查看该账本；
+   · 「谁在账本里」由账本成员决定，不再给每笔账打 visibility 标记。 */
+const LEDGER_NAME_MAX = 20;
+/** 规范化账本可见成员名单 → 库里存 ",2,3,"（不存在 / 已停用 / 创建者本人 / 重复项丢掉） */
+function normLedgerVisibleTo(v, ownerId) {
+  const raw = Array.isArray(v) ? v : String(v == null ? '' : v).split(',');
+  const owner = Number(ownerId) || 0;
+  const ids = [];
+  for (const x of raw) {
+    const id = Number(String(x).trim()) || 0;
+    if (!id || id === owner || ids.includes(id)) continue;
+    if (!db.get('SELECT id FROM users WHERE id = ? AND deleted = 0', [id])) continue;
+    ids.push(id);
+  }
+  ids.sort((a, b) => a - b);
+  return ids.length ? ',' + ids.join(',') + ',' : '';
+}
+/** ",2,3," → [2,3] */
+function ledgerVisibleToOf(row) {
+  return String((row && row.visible_to) || '')
+    .split(',').map((x) => Number(x)).filter((n) => n > 0);
+}
+/** 账本成员 = 创建者（管理员，自动接入）+ 可见人员名单 */
+function ledgerMemberIds(row) {
+  const ids = [];
+  const owner = Number(row && row.owner_id) || 0;
+  if (owner) ids.push(owner);
+  for (const id of ledgerVisibleToOf(row)) if (!ids.includes(id)) ids.push(id);
+  return ids;
+}
+function shapeLedger(row, me) {
+  return {
+    id: row.id,
+    name: row.name,
+    ownerId: Number(row.owner_id) || 0,
+    visibleTo: ledgerVisibleToOf(row),
+    memberIds: ledgerMemberIds(row),
+    canManage: !!(me && me.is_admin),
+  };
+}
+function ledgerAccessible(me, row) {
+  if (!me || !row) return false;
+  if (me.is_admin) return true;
+  return ledgerVisibleToOf(row).includes(Number(me.id));
+}
+function billLedgerRows() {
+  return db.all('SELECT * FROM bill_ledgers ORDER BY id');
+}
+/** 当前用户能看到的公共账本（管理员看到全部；普通成员只看到含自己的） */
+function listLedgers(me) {
+  return billLedgerRows().filter((r) => ledgerAccessible(me, r)).map((r) => shapeLedger(r, me));
+}
+function getLedger(me, id) {
+  const row = db.get('SELECT * FROM bill_ledgers WHERE id = ?', [Number(id) || 0]);
+  if (!row) throw fail('公共账本不存在', 404);
+  if (!ledgerAccessible(me, row)) throw fail('没有权限查看这个公共账本', 403);
+  return row;
+}
+function normLedgerName(raw, excludeId) {
+  const name = String(raw == null ? '' : raw).replace(/[\r\n\t]/g, ' ').trim().slice(0, LEDGER_NAME_MAX);
+  if (!name) throw fail('请填写公共账本名称');
+  const same = db.get('SELECT id FROM bill_ledgers WHERE name = ? AND id != ?', [name, Number(excludeId) || 0]);
+  if (same) throw fail('已经有同名的公共账本了', 409);
+  return name;
+}
+function createLedger(me, b) {
+  if (!me || !me.is_admin) throw fail('只有管理员可以建立公共账本', 403);
+  const x = b || {};
+  const name = normLedgerName(x.name, 0);
+  const visibleTo = normLedgerVisibleTo(x.visibleTo !== undefined ? x.visibleTo : x.visible_to, me.id);
+  const now = new Date().toISOString();
+  const res = db.run(
+    'INSERT INTO bill_ledgers (name, owner_id, visible_to, created_at, updated_at) VALUES (?,?,?,?,?)',
+    [name, me.id, visibleTo, now, now],
+  );
+  return shapeLedger(db.get('SELECT * FROM bill_ledgers WHERE id = ?', [res.lastInsertRowid]), me);
+}
+function updateLedger(me, id, b) {
+  if (!me || !me.is_admin) throw fail('只有管理员可以修改公共账本', 403);
+  const row = getLedger(me, id);
+  const x = b || {};
+  const name = x.name !== undefined ? normLedgerName(x.name, row.id) : row.name;
+  let visibleTo = row.visible_to;
+  const rawTo = x.visibleTo !== undefined ? x.visibleTo : x.visible_to;
+  if (rawTo !== undefined) visibleTo = normLedgerVisibleTo(rawTo, row.owner_id);
+  db.run('UPDATE bill_ledgers SET name = ?, visible_to = ?, updated_at = ? WHERE id = ?',
+    [name, visibleTo, new Date().toISOString(), row.id]);
+  return shapeLedger(db.get('SELECT * FROM bill_ledgers WHERE id = ?', [row.id]), me);
+}
+function removeLedger(me, id) {
+  if (!me || !me.is_admin) throw fail('只有管理员可以删除公共账本', 403);
+  const row = getLedger(me, id);
+  db.run('DELETE FROM bill_ledgers WHERE id = ?', [row.id]);
+  return { removed: 1, id: row.id };
+}
+/** 某个账本口径下要列出 / 统计哪些人的账；不传 ledgerId = 只看自己的 */
+function scopeUserIds(me, ledgerId) {
+  if (ledgerId === undefined || ledgerId === null || ledgerId === ''
+    || ledgerId === 'mine' || ledgerId === 'all') {
+    return [Number(me.id)];
+  }
+  const row = getLedger(me, ledgerId);
+  return ledgerMemberIds(row);
+}
+/** 当前用户可见的全部账目归属人（自己的 + 他能看到的公共账本成员）—— 预算提醒按此口径 */
+function visibleUserIds(me) {
+  const set = new Set([Number(me.id)]);
+  for (const row of billLedgerRows()) {
+    if (!ledgerAccessible(me, row)) continue;
+    for (const id of ledgerMemberIds(row)) set.add(Number(id));
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+function inSql(ids, column) {
+  if (!ids.length) return { sql: '1 = 0', params: [] };
+  return { sql: (column || 'user_id') + ' IN (' + ids.map(() => '?').join(',') + ')', params: ids.slice() };
+}
+function ledgerRowAccessible(row, userId, isAdmin) {
+  if (isAdmin) return true;
+  return ledgerVisibleToOf(row).includes(Number(userId));
+}
 
 /* ── 设置 ─────────────────────────────────────────────────── */
 
@@ -118,17 +246,36 @@ const putSetting = (key, value) => db.run(
   [key, String(value == null ? '' : value)],
 );
 
+/* v5.6.3：预置分类允许删除 —— 记下被删掉的预置分类名（settings.bill_deleted_cats）。
+   ensureCategories 每次读分类都会幂等补回出厂预置，没有这份墓碑的话删了下一次
+   又会自己长回来（「假删除」）。重新手动添加同名分类时把墓碑清掉。 */
+function deletedDefaultCats() {
+  const row = db.get('SELECT value FROM settings WHERE key = ?', ['bill_deleted_cats']);
+  if (!row || !String(row.value || '').trim()) return [];
+  try {
+    const a = JSON.parse(String(row.value));
+    return Array.isArray(a) ? a.map(String).filter(Boolean) : [];
+  } catch { return []; }
+}
+function setDeletedDefaultCats(list) {
+  const uniq = Array.from(new Set((list || []).map(String).filter(Boolean)));
+  putSetting('bill_deleted_cats', JSON.stringify(uniq));
+}
+
 /* ── 分类 ─────────────────────────────────────────────────── */
 
 /** 出厂预置分类。首次访问时写进 bill_categories（幂等），之后以库里的为准。 */
 function ensureCategories() {
   const rows = db.all('SELECT kind, name FROM bill_categories');
   const have = new Set(rows.map((r) => `${r.kind}:${r.name}`));
+  /* v5.6.3：被管理员删掉的预置分类不再自愈补回（否则删除只是假删除） */
+  const removed = new Set(deletedDefaultCats());
   let added = 0;
   for (const kind of ['expense', 'income']) {
     const list = parse.DEFAULT_CATEGORIES[kind];
     list.forEach((name, i) => {
       if (have.has(`${kind}:${name}`)) return;
+      if (kind === 'expense' && removed.has(name)) return;
       db.run('INSERT OR IGNORE INTO bill_categories (kind, name, sort) VALUES (?,?,?)', [kind, name, i]);
       added++;
     });
@@ -185,6 +332,9 @@ function addCategory(kind, rawName) {
   if (exists) throw fail(`「${name}」已经存在了`);
   const sort = (db.get('SELECT MAX(sort) AS m FROM bill_categories WHERE kind = ?', [kind]) || {}).m;
   db.run('INSERT INTO bill_categories (kind, name, sort) VALUES (?,?,?)', [kind, name, (Number(sort) || 0) + 1]);
+  /* v5.6.3：手动把删掉的预置分类加回来 → 墓碑作废，之后按普通分类正常保留 */
+  const removed = deletedDefaultCats();
+  if (removed.indexOf(name) >= 0) setDeletedDefaultCats(removed.filter((x) => x !== name));
   return listCategories();
 }
 
@@ -206,24 +356,204 @@ function ensureExpenseCategory(rawName) {
   return name;
 }
 
-/** 管理员删除分类（v2.0.2 起只有支出分类）。已经记过的账单**不动**（分类是名字快照），只是以后不能再选。 */function removeCategory(kind, rawName) {
+/**
+ * 管理员删除分类（只有支出分类）。
+ * v5.6.3：**预置分类也允许删除**（「其他」除外 —— 它是自动识别兜不住时的兜底分类）。
+ *   · 删预置分类时把名字记进墓碑 bill_deleted_cats，ensureCategories 不再自愈补回；
+ *   · guessCategory 以库里现有分类清单为准，不会再归到一个已经删掉的预置分类；
+ *   · 该分类下已记的账**不丢**：移到剩下的第一个分类（分类是名字快照）；
+ *   · 指向该分类的分类规则一并清掉，避免标签墙上留一条永远不生效的规则。
+ */
+function removeCategory(kind, rawName) {
   const name = String(rawName || '').trim();
   if (kind !== 'expense') throw fail('现在只记支出，收入分类已下线');
-  // 出厂预置分类不允许删。两个原因：
-  //   ① 一句话记账靠关键词往这些名字上归类，删了之后「午饭 30」会归到不存在的分类；
-  //   ② ensureCategories() 是幂等的自愈逻辑，删掉下一次 listCategories() 又会插回来，
-  //      结果只剩「账单被搬到别的分类」这一个副作用，对用户来说纯属惊吓。
-  if ((parse.DEFAULT_CATEGORIES[kind] || []).indexOf(name) >= 0) {
-    throw fail(`「${name}」是预置分类，不能删除`);
-  }
+  if (name === '其他') throw fail('「其他」是自动识别的兜底分类，不能删除');
   const cat = listCategories()[kind] || [];
   if (!name || cat.indexOf(name) < 0) throw fail('分类不存在', 404);
   // 至少留一个分类，否则记账界面会没有选项可选
   if (cat.length <= 1) throw fail('至少要保留一个分类');
-  const moved = db.run('UPDATE bills SET category = ? WHERE kind = ? AND category = ?', [cat[0], kind, name]).changes;
+  const keep = cat.find((x) => x !== name) || cat[0];
+  const moved = db.run('UPDATE bills SET category = ? WHERE kind = ? AND category = ?', [keep, kind, name]).changes;
+  const wasDefault = (parse.DEFAULT_CATEGORIES[kind] || []).indexOf(name) >= 0;
   db.run('DELETE FROM bill_categories WHERE kind = ? AND name = ?', [kind, name]);
   db.run('DELETE FROM bill_budgets WHERE category = ?', [name]);
-  return { categories: listCategories(), moved };
+  if (wasDefault) setDeletedDefaultCats(deletedDefaultCats().concat(name));
+  try {
+    const rules = loadCatRules();
+    if (rules.some((r) => r.cat === name)) saveCatRules(rules.filter((r) => r.cat !== name));
+  } catch { /* 规则清理失败不影响删分类本身 */ }
+  return { categories: listCategories(), moved, deletedDefault: wasDefault };
+}
+
+/** v5.6.3：内置规则原文（过滤掉已删掉的预置分类规则，避免「恢复默认」把已删分类带回来） */
+function builtinRulesText() {
+  const txt = parse.builtinRulesText();
+  const removed = deletedDefaultCats();
+  if (!removed.length) return txt;
+  return String(txt || '').split('\n').filter((line) => {
+    const i = line.search(/[:：]/);
+    const cat = i >= 0 ? line.slice(0, i).trim() : '';
+    return !!cat && removed.indexOf(cat) < 0;
+  }).join('\n');
+}
+
+/**
+ * v5.6.3：管理员「一键分析近 180 天账单」。只读分析，不改数据，给出两类整理建议：
+ *   ① unused     —— 近 N 天 0 笔账单的分类（含预置分类；「其他」是兜底分类，只提示不可删）
+ *   ② otherNotes —— 归在「其他」分类里、相似备注合计出现 ≥ 3 次的记录：
+ *      这些消费本该被规则识别却被落到「其他」，建议管理员选一个分类把关键词加入识别规则
+ *      （已能被现有规则关键词命中的、不适合当关键词的备注会被过滤掉）。
+ *      v5.6.4：不再要求备注完全一样 —— 去掉金额/数字/标点空格后相同、或一条包含另一条的备注
+ *      归为一组，同组合计 ≥ 3 次即列出；每组给出提炼后的共同关键词（keyword）与组内备注明细（notes）。
+ */
+
+/** v5.6.4：备注归一化 —— 去掉金额（数字 + 货币符号/单位）、标点、符号与空白，用来判断「相似」。
+ *  「星巴克 35 元」「星巴克35」「《星巴克》」→ 都归一成「星巴克」。 */
+function normalizeNoteCore(raw) {
+  let s = String(raw || '');
+  if (typeof s.normalize === 'function') {
+    try { s = s.normalize('NFKC'); } catch (_) { /* 忽略：个别环境不支持 NFKC */ }
+  }
+  s = s.replace(/[¥￥$]?\s*\d+(?:\.\s*\d+)?\s*(?:元|块钱|块|圆|角|分|毛)?/g, '');
+  s = s.replace(/[\s\p{P}\p{S}]/gu, '');
+  return s;
+}
+
+/** v5.6.4：从一组相似归一化词里提炼共同关键词：优先取「是其它所有词的子串」的最短词（≥2 字），
+ *  否则取最长公共子串（≥2 字）；都没有返回空串（调用方再退回原始备注）。 */
+function commonKeywordOf(cores) {
+  const arr = [...new Set((cores || []).filter(Boolean))];
+  if (!arr.length) return '';
+  if (arr.length === 1) return arr[0];
+  const byLen = arr.slice().sort((a, b) => a.length - b.length);
+  for (const c of byLen) {
+    if (c.length >= 2 && arr.every((x) => x.indexOf(c) >= 0)) return c;
+  }
+  const first = byLen[0];
+  let best = '';
+  for (let i = 0; i < first.length; i++) {
+    for (let j = i + 2; j <= first.length; j++) {
+      const sub = first.slice(i, j);
+      if (sub.length <= best.length) continue;
+      if (arr.every((x) => x.indexOf(sub) >= 0)) best = sub;
+    }
+  }
+  return best;
+}
+
+function analyzeCategories(opts) {
+  const o = opts || {};
+  const days = Math.min(Math.max(Math.round(Number(o.days)) || 180, 1), 365);
+  const to = todayKey(config.tzOffsetMinutes);
+  const from = reminders.shiftDateKey(to, -(days - 1));
+  const cats = listCategories().expense;
+  const defaults = parse.DEFAULT_CATEGORIES.expense || [];
+  const usedRows = db.all(
+    "SELECT category, COUNT(*) AS n FROM bills WHERE kind = 'expense' AND spent_on >= ? AND spent_on <= ? GROUP BY category",
+    [from, to],
+  );
+  const used = new Map(usedRows.map((r) => [String(r.category || ''), Number(r.n) || 0]));
+  const unused = cats.filter((c) => !used.get(c)).map((c) => ({
+    name: c,
+    isDefault: defaults.indexOf(c) >= 0,
+    /* 「其他」是自动识别兜不住时的兜底分类，必须保留 */
+    deletable: c !== '其他',
+  }));
+  const countRow = db.get(
+    "SELECT COUNT(*) AS n FROM bills WHERE kind = 'expense' AND spent_on >= ? AND spent_on <= ?",
+    [from, to],
+  );
+  const rules = loadCatRules();
+  const covered = (note) => {
+    for (const r of rules) {
+      for (const kw of (r && Array.isArray(r.kws) ? r.kws : [])) {
+        const w = String(kw || '').trim();
+        if (w && note.indexOf(w) >= 0) return true;
+      }
+    }
+    return false;
+  };
+  const BAD_KW = /[:：、,，;；\s]/;
+  /* v5.6.4：取「其他」里全部备注（不再 SQL 层 HAVING ≥3）—— 单条只出现 1~2 次的相似备注
+     合并后可能达到 3 次。按出现次数降序截断，正常家庭 180 天远到不了这个量。 */
+  const rows = db.all(
+    "SELECT TRIM(note) AS note, COUNT(*) AS n, COALESCE(SUM(amount_cents),0) AS cents, MAX(spent_on) AS last_on " +
+    "FROM bills WHERE kind = 'expense' AND category = '其他' AND spent_on >= ? AND spent_on <= ? " +
+    "AND TRIM(COALESCE(note, '')) <> '' GROUP BY TRIM(note) ORDER BY n DESC, cents DESC LIMIT 3000",
+    [from, to],
+  );
+  const items = [];
+  for (const r of rows) {
+    const note = String(r.note || '').trim();
+    if (!note) continue;
+    const core = normalizeNoteCore(note);
+    if (core.length < 2 || core.length > 20) continue;
+    if (cats.indexOf(core) >= 0) continue;
+    if (covered(note) || covered(core)) continue;
+    items.push({
+      note,
+      core,
+      key: core.toLowerCase(),
+      count: Number(r.n) || 0,
+      totalCents: Number(r.cents) || 0,
+      lastOn: String(r.last_on || ''),
+    });
+  }
+  /* 相似归组（并查集）：归一化后相同，或一条包含另一条 */
+  const parent = items.map((_, i) => i);
+  const find = (i) => {
+    while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      const a = items[i].key;
+      const b = items[j].key;
+      if (a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0) union(i, j);
+    }
+  }
+  const buckets = new Map();
+  for (let i = 0; i < items.length; i++) {
+    const root = find(i);
+    if (!buckets.has(root)) buckets.set(root, []);
+    buckets.get(root).push(items[i]);
+  }
+  const otherNotes = [];
+  for (const arr of buckets.values()) {
+    const count = arr.reduce((s, x) => s + x.count, 0);
+    if (count < 3) continue;
+    const totalCents = arr.reduce((s, x) => s + x.totalCents, 0);
+    const lastOn = arr.reduce((m, x) => (x.lastOn > m ? x.lastOn : m), '');
+    const notes = arr.slice()
+      .sort((a, b) => (b.count - a.count) || (b.core.length - a.core.length) || a.note.localeCompare(b.note))
+      .map((x) => ({ note: x.note, count: x.count, totalCents: x.totalCents, lastOn: x.lastOn }));
+    /* 提炼共同关键词；提炼出来的词必须真能命中组里的备注（不然加进规则也没用），
+       命不中时退回出现最多的那条原始备注；原始备注也不能当关键词就整组跳过。 */
+    let keyword = commonKeywordOf(arr.map((x) => x.core));
+    if (!keyword || !arr.some((x) => x.note.indexOf(keyword) >= 0)) {
+      const top = notes[0].note;
+      keyword = (top.length >= 2 && top.length <= 20 && !BAD_KW.test(top) && !/^\d+(?:\.\d+)?$/.test(top)) ? top : '';
+    }
+    if (!keyword) continue;
+    if (cats.indexOf(keyword) >= 0) continue;
+    otherNotes.push({ keyword, count, totalCents, lastOn, notes });
+  }
+  otherNotes.sort((a, b) => (b.count - a.count) || (b.totalCents - a.totalCents) || a.keyword.localeCompare(b.keyword));
+  return {
+    days,
+    from,
+    to,
+    billCount: Number(countRow && countRow.n) || 0,
+    minCount: 3,
+    unused,
+    otherNotes: otherNotes.slice(0, 100),
+    analyzedAt: new Date().toISOString(),
+  };
 }
 
 /* ── 预算 ─────────────────────────────────────────────────── */
@@ -328,6 +658,8 @@ function shape(row, me) {
       || (row.source === 'ocr' ? 'ai_image' : 'local_text'),
     raw: row.raw,
     spentOn: row.spent_on,
+    /* v5.6.0：一句话里读到的时刻（HH:MM；空串 = 没指定） */
+    spentTime: String(row.spent_time || ''),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     mine: !!(me && row.user_id === me.id),
@@ -336,17 +668,31 @@ function shape(row, me) {
 
 /**
  * 账单列表（默认按记账日期倒序）。
- * ★ 不做可见性过滤：需求明确「家庭成员可查看全部家庭账单」。
- *   `scope='mine'` 才按 user_id 过滤，那是用户自己点「只看我的」。
+ * v5.6.1：默认只列**自己的账**；传 ledgerId 时列该公共账本成员（管理员 + 可见人员）的账。
+ * 传入无权查看的账本会 403，不会静默返回空列表。
  */
-function list(me, o) {
+/** 列表 / 合计共用的筛选条件（v5.6.2 抽出：支持按人筛选 + 合计） */
+function listWhere(me, o) {
   const opt = o || {};
   const where = [];
   const params = [];
-  if (opt.scope === 'mine') { where.push('user_id = ?'); params.push(me.id); }
+  /* v5.6.2：scope=visible → 自己 + 可访问公共账本的全部成员（首页日历 / 当日聚合用） */
+  const ids = (!opt.ledgerId && String(opt.scope || '') === 'visible')
+    ? visibleUserIds(me)
+    : scopeUserIds(me, opt.ledgerId);
+  const sc = inSql(ids, 'user_id');
+  where.push(sc.sql);
+  params.push(...sc.params);
   // ★ v2.0.2 只记支出：历史收入账保留在库里但**一律不展示** ——
   //   明细 / 搜索 / CSV 导出都是这一个口径，不再提供 kind 参数切换。
   where.push("kind = 'expense'");
+  /* v5.6.2：按人筛选（userId / ownerId 兼容）。只能在本口径可见的人里筛：
+     传了范围外的 id 时结果自然为空 —— 不会越权看到别人的账。 */
+  const uid = Number(opt.userId != null ? opt.userId : opt.ownerId) || 0;
+  if (uid > 0) {
+    if (!ids.map(Number).includes(uid)) { where.push('1 = 0'); }
+    else { where.push('user_id = ?'); params.push(uid); }
+  }
   if (opt.category && opt.category !== '全部') { where.push('category = ?'); params.push(String(opt.category)); }
   if (opt.from && DATE_RE.test(opt.from)) { where.push('spent_on >= ?'); params.push(opt.from); }
   if (opt.to && DATE_RE.test(opt.to)) { where.push('spent_on <= ?'); params.push(opt.to); }
@@ -355,10 +701,26 @@ function list(me, o) {
     const like = `%${String(opt.q).slice(0, 50)}%`;
     params.push(like, like, like, like);
   }
+  return { where, params };
+}
+
+function list(me, o) {
+  const opt = o || {};
+  const { where, params } = listWhere(me, opt);
   const limit = Math.min(Math.max(Number(opt.limit) || 200, 1), 1000);
   const sql = `SELECT * FROM bills ${where.length ? 'WHERE ' + where.join(' AND ') : ''}` +
     ' ORDER BY spent_on DESC, id DESC LIMIT ' + limit;
   return db.all(sql, params).map((r) => shape(r, me));
+}
+
+/** v5.6.2：与 list 同一套筛选条件下的合计（不受 limit 截断影响） */
+function total(me, o) {
+  const { where, params } = listWhere(me, o || {});
+  const row = db.get(
+    `SELECT COALESCE(SUM(amount_cents),0) AS s, COUNT(*) AS n FROM bills ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`,
+    params,
+  );
+  return { totalCents: Number(row && row.s) || 0, count: Number(row && row.n) || 0 };
 }
 
 function getById(id) {
@@ -378,8 +740,16 @@ function insertBill(me, b) {
   const cents = Math.round(Number(b.amountCents));
   if (!Number.isFinite(cents) || cents <= 0) throw fail('金额需要大于 0');
   if (cents > 100000000) throw fail('金额太大了（上限 100 万元）');
-  const category = String(b.category || '').trim().slice(0, 12) || '其他';
+  let category = String(b.category || '').trim().slice(0, 12);
   const names = allCategoryNames(kind);
+  /* v5.6.3：已删掉的预置分类不再自动复活 —— 旧页面缓存 / AI 仍可能传来这个名字，
+     统一落回兜底分类（有「其他」用「其他」，否则用现有第一个分类）。 */
+  if (kind === 'expense' && category && deletedDefaultCats().indexOf(category) >= 0) category = '';
+  if (!category) {
+    category = (kind === 'expense' && names.indexOf('其他') >= 0)
+      ? '其他'
+      : (names[0] || '其他');
+  }
   if (names.length && names.indexOf(category) < 0) {
     /* v3.0.0：分类不再要求「先去设置页手动创建」—— 大模型返回什么就自动建什么（需求 4）。
        只对支出开放（本版只记支出）；金额里编不出分类以外的东西，宽度受 12 字上限约束。 */
@@ -393,22 +763,21 @@ function insertBill(me, b) {
   const src = SOURCES.has(b.source) ? b.source : 'text';
   const CHANNELS = new Set(['manual', 'local_text', 'ai_image', 'wecom_text', 'wecom_image']);
   const channel = CHANNELS.has(b.channel) ? b.channel : (src === 'ocr' ? 'ai_image' : 'local_text');
+  /* v5.6.0：时刻只收合法的 HH:MM，其它一律当没指定 */
+  const timeIn = String(b.spentTime == null ? '' : b.spentTime).trim();
+  const spentTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(timeIn) ? timeIn : '';
   const res = db.run(
-    'INSERT INTO bills (user_id, owner_name, kind, amount_cents, category, note, platform, source, source_channel, raw, spent_on, created_at, updated_at)' +
-    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO bills (user_id, owner_name, kind, amount_cents, category, note, platform, source, source_channel, raw, spent_on, spent_time, created_at, updated_at)' +
+    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     [me.id, me.display_name || me.username || '', kind, cents, category,
       String(b.note || '').slice(0, 200), String(b.platform || '').trim().slice(0, 20),
       src, channel,
-      String(b.raw || '').slice(0, 2000), pickDate(b.spentOn, tz), now, now],
+      String(b.raw || '').slice(0, 2000), pickDate(b.spentOn, tz), spentTime, now, now],
   );
   return getById(res.lastInsertRowid);
 }
 
-/**
- * 记账后的预算检查。
- * @returns {null|{category:string, spentCents:number, budgetCents:number, over:boolean}}
- */
-function checkBudget(bill) {
+function checkBudget(bill, me) {
   if (!bill || bill.kind !== 'expense') return null;
   const b = db.get('SELECT amount_cents FROM bill_budgets WHERE category = ? AND amount_cents > 0', [bill.category]);
   if (!b) return null;
@@ -416,9 +785,13 @@ function checkBudget(bill) {
   if (!isMonthKey(month)) return null;
   const rg = monthRange(month);
   if (!rg) return null;
+  /* v5.6.1：预算累计按「当前查看者能看到的账」算（自己 + 可访问公共账本成员）；
+     没有 me 时按这笔账的记账人本人算，避免把别人的私账算进来。 */
+  const ids = me ? visibleUserIds(me) : [Number(bill.user_id) || 0];
+  const sc = inSql(ids, 'user_id');
   const row = db.get(
-    "SELECT COALESCE(SUM(amount_cents),0) AS s FROM bills WHERE kind = 'expense' AND category = ? AND spent_on >= ? AND spent_on < ?",
-    [bill.category, rg[0], rg[1]],
+    "SELECT COALESCE(SUM(amount_cents),0) AS s FROM bills WHERE kind = 'expense' AND category = ? AND spent_on >= ? AND spent_on < ? AND " + sc.sql,
+    [bill.category, rg[0], rg[1], ...sc.params],
   );
   const spent = Number(row && row.s) || 0;
   const budget = Number(b.amount_cents) || 0;
@@ -466,7 +839,10 @@ const money = (cents) => `¥${parse.fmtYuan(cents)}`;
 /** 系统回复气泡的文案（v2.0.2 起只有支出） */
 function systemTextFor(bill, alert) {
   let s = `已记一笔支出：${bill.category} ${money(bill.amount_cents)}${bill.note ? `（${bill.note}）` : ''}`;
-  if (bill.spent_on !== todayKey(config.tzOffsetMinutes)) s += ` · ${bill.spent_on}`;
+  /* v5.6.0：非今天，或一句话里带了时刻 → 把日期（和时刻）带上，方便核对是哪一笔 */
+  if (bill.spent_time || bill.spent_on !== todayKey(config.tzOffsetMinutes)) {
+    s += ` · ${bill.spent_on}${bill.spent_time ? ` ${bill.spent_time}` : ''}`;
+  }
   if (alert && alert.over) {
     s += `\n⚠️ 「${alert.category}」本月已花 ${money(alert.spentCents)}，达到/超过预算 ${money(alert.budgetCents)}`;
   }
@@ -809,13 +1185,19 @@ function deleteDraft(me, id) {
    口径与明细列表完全相同：只看支出（v2.0.2 起收入一律不展示）；
    账单天然全家共享（表上没有 visibility 列），所以这里不做任何人过滤 ——
    「该日家庭记账金额总和」指的就是全家。 */
-function calendar(me, month) {
+function calendar(me, month, ledgerId, opts) {
   const m = isMonthKey(String(month || '')) ? String(month) : todayKey(config.tzOffsetMinutes).slice(0, 7);
   const rg = monthRange(m);
+  /* v5.6.2：首页日历传 opts.visible（或 scope=visible）→ 自己 + 所在公共账本的全部成员；
+     没加入任何公共账本时 visibleUserIds(me) = [me.id]，与旧行为一致。 */
+  const vis = !!(opts && (opts.visible || String(opts.scope || '') === 'visible'));
+  const ids = (vis && !ledgerId) ? visibleUserIds(me) : scopeUserIds(me, ledgerId);
+  const sc = inSql(ids, 'user_id');
   const rows = db.all(
     "SELECT spent_on AS d, SUM(amount_cents) AS total, COUNT(*) AS cnt" +
-    " FROM bills WHERE kind = 'expense' AND spent_on >= ? AND spent_on < ? GROUP BY spent_on ORDER BY d",
-    rg,
+    " FROM bills WHERE kind = 'expense' AND spent_on >= ? AND spent_on < ? AND " + sc.sql +
+    " GROUP BY spent_on ORDER BY d",
+    [...rg, ...sc.params],
   );
   const days = rows.map((r) => ({
     date: r.d,
@@ -844,15 +1226,22 @@ function recordFromText(me, text, opts) {
   // ★ 基准日可注入：相对词（今天/昨天/前天）要有个「今天」才能解析。
   //   测试里注入固定值 → 断言不随「跑测试那天」漂移。
   const baseDay = DATE_RE.test(String(o.todayKey || '')) ? o.todayKey : todayKey(o.tzOffsetMinutes);
-  const parsed = parse.parseBillText(text, {
+  /* v5.6.0：一句话可以写多笔（「早餐 12 元，午餐 25 元」）—— 按金额拆段后逐段解析；
+     只有一笔时拆分结果是原句，行为与旧版完全等价。 */
+  const parseOpts = {
     todayKey: baseDay,
     // ★ v2.0.2 只记支出：候选分类只给支出的 —— 收入分类名（工资/红包…）混进来
     //   会把「给孩子的红包 88」归到收入分类「红包」上，入不了库。
     extraCategories: current.expense,
     rules: loadCatRules(),          // v4.17.0 需求 5：用户自维护规则优先于内置关键词
-  });
+  };
+  const input = String(text == null ? '' : text).trim().slice(0, 1000);
+  const segs = parse.splitBillItems(input);
+  const parsedList = (segs.length ? segs : [input]).filter(Boolean)
+    .map((seg) => parse.parseBillText(seg, parseOpts));
+  const parsed = parsedList[0] || parse.parseBillText(input, parseOpts);
 
-  if (!parsed.ok) {
+  if (!parsedList.some((p) => p.ok)) {
     const userMsg = pushChat(me, 'user', String(text || '').slice(0, 500));
     const hint = '这句话里没找到金额。可以试试：「今天买菜 30 元」「昨天打车 26」「这个月房租 3500」';
     const sys = pushChat(me, 'system', hint);
@@ -861,8 +1250,10 @@ function recordFromText(me, text, opts) {
 
   /* ★ v2.0.2 只记支出：解析出「收入」方向的一句话不再入账，回一句说明。
      用系统气泡而不是报错 —— 这不是故障，是产品口径变了，要让人看得明白；
-     也照常写下用户气泡，让这段对话在聊天记录里是完整的一问一答。 */
-  if (parsed.kind === 'income') {
+     也照常写下用户气泡，让这段对话在聊天记录里是完整的一问一答。
+     v5.6.0：多笔里混了收入条目时只记支出那几笔，收入条目跳过（与单笔口径一致）。 */
+  const expenses = parsedList.filter((p) => p.ok && p.kind !== 'income');
+  if (!expenses.length) {
     const userMsg = pushChat(me, 'user', String(text || '').slice(0, 500));
     const sys = pushChat(me, 'system',
       '现在只记支出啦，「收到 / 工资 / 报销」这类收入不再入账。要记花销的话，直接写「今天买菜 30 元」就好。');
@@ -872,50 +1263,73 @@ function recordFromText(me, text, opts) {
   /* ★ 防误点：短时间内「同方向 + 同金额」→ **先不入库**，回一个 needConfirm 让前端问一句，
      用户确认后再带 confirm 重发一次。
      刻意连用户那句话都不写进聊天记录：否则「取消」之后聊天窗里会留下一条没有对应账目的
-     用户气泡，看起来像「记了但没生效」。确认入库时才会正常写下用户气泡 + 系统气泡。 */
+     用户气泡，看起来像「记了但没生效」。确认入库时才会正常写下用户气泡 + 系统气泡。
+     v5.6.0：多笔时逐笔检查，任意一笔命中就先整句确认（确认后整句一起入账，防止半截入库）。 */
   if (!o.confirm) {
-    const dup = findRecentDuplicate(me, parsed.kind, parsed.amountCents);
-    if (dup) {
-      return {
-        ok: false,
-        needConfirm: true,
-        duplicate: {
-          id: dup.id,
-          kind: dup.kind,
-          amountCents: Number(dup.amount_cents) || 0,
-          category: dup.category,
-          note: dup.note,
-          spentOn: dup.spent_on,
-        },
-        parsed,
-        chat: [],
-        alert: null,
-      };
+    for (const p of expenses) {
+      const dup = findRecentDuplicate(me, p.kind, p.amountCents);
+      if (dup) {
+        return {
+          ok: false,
+          needConfirm: true,
+          duplicate: {
+            id: dup.id,
+            kind: dup.kind,
+            amountCents: Number(dup.amount_cents) || 0,
+            category: dup.category,
+            note: dup.note,
+            spentOn: dup.spent_on,
+          },
+          parsed: p,
+          pendingCount: expenses.length,
+          chat: [],
+          alert: null,
+        };
+      }
     }
   }
 
   const userMsg = pushChat(me, 'user', String(text || '').slice(0, 500));
-  const row = insertBill(me, {
-    kind: parsed.kind,
-    amountCents: parsed.amountCents,
-    category: parsed.category,
-    note: parsed.note,
-    source: o.source === 'ocr' ? 'ocr' : 'text',
-    // v4.10.0（A9=③）：网页一句话 = local_text；微信一句话由调用方传 wecom_text
-    channel: o.channel,
-    raw: parsed.raw,
-    spentOn: parsed.dateKey,
-  });
-  const alert = checkBudget(row);
-  /* v4.3.2 需求 1：入库后再比一次「有没有高度相似的旧账」。
-     放在入库**之后**（而不是之前拦下来）是刻意的：这是提示，不是拦截 ——
-     正常记账的路径一秒都不能被拖慢或多一次往返。命中与否都不影响这笔账已经记上。 */
-  const similar = findSimilarBill(me, {
-    kind: row.kind, amountCents: row.amount_cents, category: row.category,
-    note: row.note, spentOn: row.spent_on, excludeId: row.id,
-  });
-  const sys = pushChat(me, 'system', systemTextFor(row, alert), row.id);
-  return { ok: true, bill: shape(row, me), chat: [shapeChat(userMsg), shapeChat(sys)], alert, parsed, similar };
+  const chat = [shapeChat(userMsg)];
+  const items = [];
+  for (const p of expenses) {
+    const row = insertBill(me, {
+      kind: p.kind,
+      amountCents: p.amountCents,
+      category: p.category,
+      note: p.note,
+      source: o.source === 'ocr' ? 'ocr' : 'text',
+      // v4.10.0（A9=③）：网页一句话 = local_text；微信一句话由调用方传 wecom_text
+      channel: o.channel,
+      raw: p.raw,
+      spentOn: p.dateKey,
+      spentTime: p.time,            // v5.6.0：一句话里读到的时刻（可空）
+    });
+    const alert = checkBudget(row, me);
+    /* v4.3.2 需求 1：入库后再比一次「有没有高度相似的旧账」。
+       放在入库**之后**（而不是之前拦下来）是刻意的：这是提示，不是拦截 ——
+       正常记账的路径一秒都不能被拖慢或多一次往返。命中与否都不影响这笔账已经记上。 */
+    const similar = findSimilarBill(me, {
+      kind: row.kind, amountCents: row.amount_cents, category: row.category,
+      note: row.note, spentOn: row.spent_on, excludeId: row.id,
+    });
+    chat.push(shapeChat(pushChat(me, 'system', systemTextFor(row, alert), row.id)));
+    items.push({ bill: shape(row, me), alert, similar });
+  }
+  const first = items[0];
+  return {
+    ok: true,
+    bill: first.bill,
+    bills: items.map((x) => x.bill),
+    items,
+    chat,
+    alert: first.alert,
+    parsed,
+    parsedList,
+    similar: first.similar,
+    // v5.6.0：这一句记了几笔（前端 toast / 提示用）
+    count: items.length,
+  };
 }
 
 /**
@@ -1018,13 +1432,15 @@ function sumFor(where, params) {
  *  @param {number|null} userId  传人就只数这个人的账，传 null 是全家
  *  v6.0.2：原来这段 SQL 内联在 stats() 里只给全家用；首屏卡片要能切「我的」，
   抽成一个函数，两条口径共用同一段 SQL，不会哪天只改了一边。 */
-function catRank(rg, userId) {
-  const where = "kind='expense' AND spent_on >= ? AND spent_on < ?" + (userId == null ? '' : ' AND user_id = ?');
-  const params = userId == null ? [rg[0], rg[1]] : [rg[0], rg[1], userId];
+function catRank(rg, userIds) {
+  const ids = Array.isArray(userIds) ? userIds.map(Number).filter(Boolean)
+    : (userIds == null ? [] : [Number(userIds)]);
+  const sc = inSql(ids, 'user_id');
   return db.all(
-    `SELECT category, SUM(amount_cents) AS cents FROM bills WHERE ${where}` +
+    "SELECT category, SUM(amount_cents) AS cents FROM bills WHERE kind='expense'" +
+    " AND spent_on >= ? AND spent_on < ? AND " + sc.sql +
     ' GROUP BY category ORDER BY cents DESC LIMIT 12',
-    params,
+    [rg[0], rg[1], ...sc.params],
   ).map((r) => ({ category: r.category, amountCents: Number(r.cents) || 0 }));
 }
 
@@ -1042,48 +1458,60 @@ function stats(me, opts) {
   const month = isMonthKey(String(o.month || '')) ? o.month : day.slice(0, 7);
   /* v4.22.0 需求 3：当月口径用半开区间（不用 LIKE 绑定参数），让 (kind, spent_on) 索引真正走范围 */
   const rg = monthRange(month);
+  const pm = prevMonthKey(month);
+  const prg = monthRange(pm);
+  const own = [Number(me.id)];
+  const ownSc = inSql(own, 'user_id');
+  const personal = {
+    day: sumFor('user_id = ? AND spent_on = ?', [me.id, day]),
+    month: sumFor('user_id = ? AND spent_on >= ? AND spent_on < ?', [me.id, rg[0], rg[1]]),
+  };
+  const personalCategory = catRank(rg, own);
+  const ledgers = listLedgers(me).map((l) => {
+    const row = db.get('SELECT * FROM bill_ledgers WHERE id = ?', [l.id]);
+    const ids = ledgerMemberIds(row);
+    const sc = inSql(ids, 'user_id');
+    const monthStats = sumFor(sc.sql + ' AND spent_on >= ? AND spent_on < ?', [...sc.params, rg[0], rg[1]]);
+    const dayStats = sumFor(sc.sql + ' AND spent_on = ?', [...sc.params, day]);
+    const pmStats = prg ? sumFor(sc.sql + ' AND spent_on >= ? AND spent_on < ?', [...sc.params, prg[0], prg[1]]) : null;
+    return {
+      id: l.id,
+      name: l.name,
+      day: dayStats,
+      month: monthStats,
+      monthByCategory: catRank(rg, ids),
+      prevMonth: prg ? {
+        month: pm,
+        stats: pmStats,
+        monthByCategory: catRank(prg, ids),
+      } : null,
+    };
+  });
   const out = {
     day,
     month,
-    personal: {
-      day: sumFor("user_id = ? AND spent_on = ?", [me.id, day]),
-      month: sumFor("user_id = ? AND spent_on >= ? AND spent_on < ?", [me.id, rg[0], rg[1]]),
-    },
-    family: {
-      day: sumFor('spent_on = ?', [day]),
-      month: sumFor('spent_on >= ? AND spent_on < ?', [rg[0], rg[1]]),
-    },
-    // 支出按分类的小计（当月），给统计卡片画排行用
-    monthByCategory: catRank(rg, null),
-    /* v6.0.2：本人当月分类排行 —— 首屏卡片切到「我的」时，右侧那五条要换成自己的账。
-       ★ 与 monthByCategory 同口径（只算支出、同一个月范围），只多一个 user_id 条件。 */
-    personalCategory: catRank(rg, me.id),
-    /* v6.6.0 需求 3：「总支出和 top 支出计算较上月数据」——
-       上月那一套口径必须与本月**完全同源**（同一条 sumFor、同一个 catRank），
-       否则「较上月 +12%」会和「上月分类加起来不等于上月总额」这种账对不上。
-       一次算好下发，前端只做除法，不自己再累加一遍明细。 */
-    prevMonth: (() => {
-      const pm = prevMonthKey(month);
-      const prg = monthRange(pm);
-      if (!prg) return null;
-      return {
-        month: pm,
-        personal: sumFor('user_id = ? AND spent_on >= ? AND spent_on < ?', [me.id, prg[0], prg[1]]),
-        family: sumFor('spent_on >= ? AND spent_on < ?', [prg[0], prg[1]]),
-        monthByCategory: catRank(prg, null),
-        personalCategory: catRank(prg, me.id),
-      };
-    })(),
+    personal,
+    personalCategory,
+    ledgers,
+    prevMonth: prg ? {
+      month: pm,
+      personal: sumFor('user_id = ? AND spent_on >= ? AND spent_on < ?', [me.id, prg[0], prg[1]]),
+      personalCategory: catRank(prg, own),
+    } : null,
   };
   // v4.0.0：日期范围筛选（from/to 都合法才启用）
   if (DATE_RE.test(String(o.from || '')) && DATE_RE.test(String(o.to || '')) && o.from <= o.to) {
     out.range = {
       from: o.from,
       to: o.to,
-      personal: rangeStats(o.from, o.to, me.id),
-      family: rangeStats(o.from, o.to, null),
+      personal: rangeStats(o.from, o.to, own),
+      ledgers: ledgers.map((l) => {
+        const row = db.get('SELECT * FROM bill_ledgers WHERE id = ?', [l.id]);
+        return { id: l.id, name: l.name, stats: rangeStats(o.from, o.to, ledgerMemberIds(row)) };
+      }),
     };
   }
+  void ownSc;
   return out;
 }
 
@@ -1103,17 +1531,21 @@ function update(me, id, patch) {
     note: b.note !== undefined ? String(b.note).slice(0, 200) : row.note,
     platform: b.platform !== undefined ? String(b.platform).trim().slice(0, 20) : (row.platform || ''),
     spentOn: b.spentOn !== undefined ? pickDate(b.spentOn, config.tzOffsetMinutes) : row.spent_on,
+    /* v5.6.0：时刻（编辑弹窗没给这个字段 → 沿用库里原值，不会被清掉） */
+    spentTime: b.spentTime !== undefined
+      ? (/^([01]\d|2[0-3]):[0-5]\d$/.test(String(b.spentTime).trim()) ? String(b.spentTime).trim() : '')
+      : String(row.spent_time || ''),
   };
   if (!Number.isFinite(next.amountCents) || next.amountCents <= 0) throw fail('金额需要大于 0');
   if (next.amountCents > 100000000) throw fail('金额太大了（上限 100 万元）');
   const names = allCategoryNames(next.kind);
   if (names.length && names.indexOf(next.category) < 0) throw fail(`「${next.category}」不是有效的分类，请重新选择`);
   db.run(
-    'UPDATE bills SET kind=?, amount_cents=?, category=?, note=?, platform=?, spent_on=?, updated_at=? WHERE id=?',
-    [next.kind, next.amountCents, next.category, next.note, next.platform, next.spentOn, new Date().toISOString(), row.id],
+    'UPDATE bills SET kind=?, amount_cents=?, category=?, note=?, platform=?, spent_on=?, spent_time=?, updated_at=? WHERE id=?',
+    [next.kind, next.amountCents, next.category, next.note, next.platform, next.spentOn, next.spentTime, new Date().toISOString(), row.id],
   );
   const out = getById(row.id);
-  return { bill: shape(out, me), alert: checkBudget(out) };
+  return { bill: shape(out, me), alert: checkBudget(out, me) };
 }
 
 function remove(me, id) {
@@ -1142,7 +1574,7 @@ const SOURCE_CHANNEL_CN = {
  * 导出 CSV 文本（含 UTF-8 BOM，Excel 直接双击打开不乱码）。
  * ★ v2.0.2 只记支出：不再有「收支类型」列（全是支出，这一列成了纯噪音）。
  * @param {object} me
- * @param {{from?:string, to?:string, scope?:'mine'|'family', kind?:string}} [opts]
+ * @param {{from?:string, to?:string, ledgerId?:number|string, kind?:string}} [opts]
  */
 function exportCsv(me, opts) {
   const o = opts || {};
@@ -1164,29 +1596,29 @@ function exportCsv(me, opts) {
 
 const WEEK_CN = ['日', '一', '二', '三', '四', '五', '六'];
 
-function rangeStats(fromKey, toKey, userId) {
-  const where = ['spent_on >= ?', 'spent_on <= ?'];
-  const params = [fromKey, toKey];
-  if (userId != null) { where.push('user_id = ?'); params.push(userId); }
+function rangeStats(fromKey, toKey, userIds) {
+  const ids = Array.isArray(userIds) ? userIds.map(Number).filter(Boolean)
+    : (userIds == null ? [] : [Number(userIds)]);
+  const sc = inSql(ids, 'user_id');
+  const base = ["spent_on >= ?", "spent_on <= ?", sc.sql];
+  const baseParams = [fromKey, toKey, ...sc.params];
   /* v4.22.0 需求 3：求和与笔数合成 1 条（原来 sumFor + COUNT 两条各扫一遍）。
-     口径不变：net = 收入 − 支出；count 只数支出（v2.0.2 只记支出后与旧版一致）。 */
+     口径不变：net = 收入 − 支出；count 只数支出。 */
   const agg = db.get(
     `SELECT COALESCE(SUM(CASE WHEN kind = 'income'  THEN amount_cents ELSE 0 END), 0) AS income,
             COALESCE(SUM(CASE WHEN kind = 'expense' THEN amount_cents ELSE 0 END), 0) AS expense,
             COALESCE(SUM(CASE WHEN kind = 'expense' THEN 1 ELSE 0 END), 0) AS n
-       FROM bills WHERE ${where.join(' AND ')}`,
-    params,
+       FROM bills WHERE ${base.join(' AND ')}`,
+    baseParams,
   ) || {};
   const income = Number(agg.income) || 0;
   const expense = Number(agg.expense) || 0;
-  const s = { incomeCents: income, expenseCents: expense, netCents: income - expense };
   const top = db.all(
-    "SELECT category, SUM(amount_cents) AS cents FROM bills WHERE kind='expense' AND spent_on >= ? AND spent_on <= ?" +
-    (userId != null ? ' AND user_id = ?' : '') +
+    "SELECT category, SUM(amount_cents) AS cents FROM bills WHERE kind='expense' AND " + base.join(' AND ') +
     ' GROUP BY category ORDER BY cents DESC LIMIT 6',
-    userId != null ? [fromKey, toKey, userId] : [fromKey, toKey],
+    baseParams,
   ).map((r) => ({ category: r.category, amountCents: Number(r.cents) || 0 }));
-  return { ...s, top, count: Number(agg.n) || 0 };
+  return { incomeCents: income, expenseCents: expense, netCents: income - expense, top, count: Number(agg.n) || 0 };
 }
 
 function dayTitle(key) {
@@ -1204,15 +1636,11 @@ function monthTitle(month) {
  * @param {string} dateKey 报表归属日（「昨天」）
  */
 function buildDailyReport(dateKey) {
-  const users = db.all("SELECT id, display_name, username, notify_email FROM users WHERE deleted = 0 AND notify_email != '' ORDER BY id");
-  const family = rangeStats(dateKey, dateKey, null);
+  const users = db.all("SELECT id, display_name, username, notify_email, is_admin FROM users WHERE deleted = 0 ORDER BY id");
+  const personal = users.map((u) => ({ user: u, stats: rangeStats(dateKey, dateKey, [u.id]) }));
+  const ledgers = billLedgerRows().map((l) => ({ id: l.id, name: l.name, memberIds: ledgerMemberIds(l), stats: rangeStats(dateKey, dateKey, ledgerMemberIds(l)) }));
   const title = dayTitle(dateKey);
-  const personal = [];
-  for (const u of users) {
-    const s = rangeStats(dateKey, dateKey, u.id);
-    personal.push({ user: u, stats: s });
-  }
-  return { dateKey, title, family, personal };
+  return { dateKey, title, ledgers, personal };
 }
 
 function buildMonthlyReport(month) {
@@ -1220,10 +1648,10 @@ function buildMonthlyReport(month) {
   const from = `${month}-01`;
   const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const to = `${month}-${String(lastDay).padStart(2, '0')}`;
-  const users = db.all("SELECT id, display_name, username, notify_email FROM users WHERE deleted = 0 AND notify_email != '' ORDER BY id");
-  const family = rangeStats(from, to, null);
-  const personal = users.map((u) => ({ user: u, stats: rangeStats(from, to, u.id) }));
-  return { month, from, to, title: monthTitle(month), family, personal };
+  const users = db.all("SELECT id, display_name, username, notify_email, is_admin FROM users WHERE deleted = 0 ORDER BY id");
+  const personal = users.map((u) => ({ user: u, stats: rangeStats(from, to, [u.id]) }));
+  const ledgers = billLedgerRows().map((l) => ({ id: l.id, name: l.name, memberIds: ledgerMemberIds(l), stats: rangeStats(from, to, ledgerMemberIds(l)) }));
+  return { month, from, to, title: monthTitle(month), ledgers, personal };
 }
 
 function reportRows(stats) {
@@ -1271,17 +1699,20 @@ function reportVars(m) {
   return {
     站名: config.siteName,
     报表标题: String(m.heading || ''),
-    范围: String(m.scope || '个人 + 家庭'),
+    范围: String(m.scope || '我的 + 公共账本'),
     副标题: String(m.badge || ''),
     明细: reportSectionLines(m.sections),
     待办: reportTodoBlock(m),
+    /* v5.6.2：推送里的记账页链接（站点访问地址没配时为空串 → 模板整行隐藏） */
+    链接: sitelink.bills(),
   };
 }
 
 function reportText(heading, badge, stats, footnote) {
   return msgTpl.render('bill_report', {
-    站名: config.siteName, 报表标题: String(heading || ''), 范围: '个人 + 家庭',
+    站名: config.siteName, 报表标题: String(heading || ''), 范围: '我的 + 公共账本',
     副标题: String(badge || ''), 明细: reportSectionLines([{ label: String(badge || ''), stats }]), 待办: '',
+    链接: sitelink.bills(),
   }).text;
 }
 
@@ -1291,6 +1722,7 @@ function reportHtml(heading, badge, stats, footnote) {
     badge,
     intro: '这是家庭记账自动生成的支出总结。',
     rows: reportRows(stats),
+    link: sitelink.bills(),
     kind: 'todo',
     footnote: footnote || '你收到这封邮件，是因为你在这个家庭空间里配置了收件邮箱。',
   });
@@ -1387,7 +1819,7 @@ function shapeTodoPreview(rows, day) {
  */
 /**
 /**
- * 群发版（企业微信 / 飞书 / 钉钉）的正文。
+ * 群发版（飞书 / 钉钉群机器人）的正文（只发公共账本口径）。
  *
  * ★ v4.28.3 需求 3：**所有渠道统一用同一套模板**。
  *   以前这里走 `bill_push`、邮件走 `bill_report`，等于让用户在两处分别维护
@@ -1400,13 +1832,14 @@ function reportPushText(m) {
   const text = msgTpl.render('bill_report', {
     站名: config.siteName,
     报表标题: String(m.heading || ''),
-    范围: String(m.scope || '全家'),
+    范围: String(m.scope || '公共账本'),
     副标题: String(m.badge || ''),
     明细: reportSectionLines(m.sections),
     /* ★ v4.28.6：群发渠道也要带待办预告 —— 与邮件**同一套组装**，不再出现
        「邮件里有今日待办、企业微信里没有」的两份正文。
        传的是什么由调用方决定：企业微信按人给（本人视角），群机器人按家庭给（只含全家可见）。 */
     待办: m.todos ? reportTodoBlock({ todos: m.todos, todoLabel: m.todoLabel, todoEmpty: m.todoEmpty }) : '',
+    链接: sitelink.bills(),
   }).text;
   return text.replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -1451,9 +1884,10 @@ function mergeReportHtml(m) {
     badge: m.badge,
     // v4.12.0：附带待办可关闭；文案里的日期随日报口径变化（当天发当天=明日，第二天发前一天=今日）
     intro: m.todos
-      ? `个人账单与家庭账单已合并到这一封；文末附上${String(m.todoLabel || '待办预告').replace(/待办预告$/, '待办')}。`
-      : '个人账单与家庭账单已合并到这一封。',
+      ? `我的账单与公共账本已合并到这一封；文末附上${String(m.todoLabel || '待办预告').replace(/待办预告$/, '待办')}。`
+      : '我的账单与公共账本已合并到这一封。',
     rows,
+    link: sitelink.bills(),
     kind: 'todo',
     footnote: '你收到这封邮件，是因为你在这个家庭空间里配置了收件邮箱。',
   });
@@ -1574,7 +2008,7 @@ async function sendReports(opts) {
      三类内容里「记账」可以单独指定首选（channel_bill），兜底永远取全局那一个。 */
   const people = [];
   const prefsMap = userprefs.loadAll();
-  for (const u of db.all('SELECT id, username, display_name, notify_email, push_channel, push_fallback FROM users WHERE deleted = 0 ORDER BY id')) {
+  for (const u of db.all('SELECT id, username, display_name, notify_email, push_channel, push_fallback, is_admin FROM users WHERE deleted = 0 ORDER BY id')) {
     people.push({
       u,
       name: u.display_name || u.username || `用户${u.id}`,
@@ -1674,20 +2108,30 @@ async function sendReports(opts) {
   const todosOf = (u) => (cfg.attachTodo ? todoPreviewFor(u.id, attachDay) : null);
   const personalOf = (r, u) => (r.personal.filter((p) => Number(p.user.id) === Number(u.id))[0] || null);
 
-  /** 某个人的日报 / 月报（家庭 + 个人合并成一封） */
-  const userMail = (u, r, suffix) => {
+  /** v5.6.1：某个人的日报 / 月报 = 「我的账」+「他看得到的公共账本」各一节 */
+  /** v5.6.1：某个人看到的报表板块 = 我的账 + 他有权限的公共账本 */
+  const userSections = (u, r) => {
     const mine = personalOf(r, u);
-    const sections = [{ label: `全家 ${r.title}`, stats: r.family }];
-    if (mine) sections.push({ label: `我的 ${r.title}`, stats: mine.stats });
-    return reportMail({
-      heading: `${r.title} ${suffix}`,
-      badge: `个人 + 家庭 · ${config.siteName}`,
-      sections,
-      todos: todosOf(u),
-      todoLabel,
-      todoEmpty,
-    });
+    const sections = [{
+      label: `我的 ${r.title}`,
+      stats: mine ? mine.stats : rangeStats(r.dateKey || r.from, r.dateKey || r.to, [u.id]),
+    }];
+    for (const l of (r.ledgers || [])) {
+      const visible = !!u.is_admin || (Array.isArray(l.memberIds) && l.memberIds.map(Number).includes(Number(u.id)));
+      if (!visible) continue;
+      sections.push({ label: `公共账本·${l.name} ${r.title}`, stats: l.stats });
+    }
+    return sections;
   };
+  const userMail = (u, r, suffix) => reportMail({
+    heading: `${r.title} ${suffix}`,
+    badge: `我的 + 公共账本 · ${config.siteName}`,
+    scope: '我的 + 公共账本',
+    sections: userSections(u, r),
+    todos: todosOf(u),
+    todoLabel,
+    todoEmpty,
+  });
 
   /**
    * 一轮投递。which='primary' 用首选通道，'fallback' 用兜底通道。
@@ -1750,7 +2194,10 @@ async function sendReports(opts) {
             if (!p.wx) continue;
             try {
               const content = reportPushText({
-                ...familyMail,
+                heading: `${r.title} ${suffix}`,
+                badge: `我的 + 公共账本 · ${config.siteName}`,
+                scope: '我的 + 公共账本',
+                sections: userSections(p.u, r),
                 todos: todosOf(p.u),
                 todoLabel,
                 todoEmpty,
@@ -1790,10 +2237,21 @@ async function sendReports(opts) {
 
   /** 一份报表的完整投递：首选 → 兜底 → 逐人交代结果 */
   const runReport = async (r, suffix) => {
+    /* v5.6.1：群机器人是全家共用群，只发公共账本的口径（不会泄露任何个人私账） */
+    const ledgerSections = (r.ledgers || []).map((l) => ({
+      label: `公共账本·${l.name} ${r.title}`,
+      stats: l.stats,
+    }));
+    if (!ledgerSections.length) {
+      ledgerSections.push({
+        label: `公共账本 ${r.title}`,
+        stats: { incomeCents: 0, expenseCents: 0, netCents: 0, top: [], count: 0 },
+      });
+    }
     const familyMail = {
       heading: `${r.title} ${suffix}`,
-      badge: `全家 · ${config.siteName}`,
-      sections: [{ label: `全家 ${r.title}`, stats: r.family }],
+      badge: `公共账本 · ${config.siteName}`,
+      sections: ledgerSections,
       todos: null,
     };
     await dispatch(r, suffix, 'primary', familyMail);
@@ -1930,10 +2388,10 @@ function start() {
 module.exports = {
   SETTINGS_DEFAULTS, loadSettings, loadCatRules, saveCatRules,
   // v4.18.0 需求 2：内置关键词表 → 设置框预置文本（「恢复默认」的还原源）
-  builtinRulesText: parse.builtinRulesText,
+  builtinRulesText, analyzeCategories,
   ensureCategories, listCategories, defaultCategories, addCategory, removeCategory,
   listBudgets, setBudget,
-  list, getById, insertBill, update, remove, shape,
+  list, listWhere, total, getById, insertBill, update, remove, shape, visibleUserIds,
   recordFromText, chatRecord, ensureExpenseCategory, checkBudget, systemTextFor,
   // v4.3.2 需求 1：高度相似（疑似重复入账）检测
   findSimilarBill, SIMILAR_WINDOW_DAYS, SIMILAR_SCORE_MIN,
@@ -1944,7 +2402,9 @@ module.exports = {
   calendar,
   chatList, pushChat, clearChat, shapeChat,
   DEFAULT_QUICKS, getQuickPhrases, setQuickPhrases, sanitizeQuicks,
-  stats, exportCsv, CSV_HEADER,
+  stats, rangeStats, exportCsv, CSV_HEADER,
+  /* v5.6.1：公共账本 CRUD（管理员）+ 查询 */
+  listLedgers, getLedger, createLedger, updateLedger, removeLedger, ledgerMemberIds,
   /* v4.16.0 需求 6：来源口径（四种来源的固定叫法）+ 报表企业微信收件人算法 */
   SOURCE_CHANNEL_CN, wecomReportRecipients,
   buildDailyReport, buildMonthlyReport, reportText, reportHtml,

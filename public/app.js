@@ -275,7 +275,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   function withRecordsKey(u) {
     const v = String(u == null ? '' : u);
     const k = recordsKey();
-    if (!k || !/^\/api\/(media|file)\//.test(v)) return v;
+    if (!k) return v;
+    /* v5.6.2：thumbUrl / assetUrl 产出的地址可能已经带上部署前缀（如 /app/familyhub/api/media/…），
+       先剥掉前缀再判断，否则缩略图地址认不出是记录类媒体 → 锁定时 403、预览图全裂。 */
+    const rel = (API_BASE && v.indexOf(API_BASE + '/api/') === 0) ? v.slice(API_BASE.length) : v;
+    if (!/^\/api\/(media|file)\//.test(rel)) return v;
     if (/[?&]rk=/.test(v)) return v;
     return v + (v.includes('?') ? '&' : '?') + 'rk=' + encodeURIComponent(k);
   }
@@ -675,9 +679,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     billChat: [],
     billStats: null,
     billMeta: null,                 // { categories, budgets, quota, ocrConfigured }
-    billScope: 'all',               // all | mine
+    billScope: 'mine',              // v5.6.1：'mine' | 公共账本 id（默认只看自己的账）
     billKind: '',                   // '' | income | expense
     billCategory: '全部',
+    /* v5.6.2 需求 1：本月明细支持「按分类 + 按人」综合筛选；0 = 全部成员 */
+    billPerson: 0,
+    /* v5.6.2 需求 1：当前筛选条件下的消费总和与笔数（来自服务端同一 where 的 SUM/COUNT） */
+    billTotalCents: 0,
+    billTotalCount: 0,
     billQuery: '',
     /* v4.28.10 需求 6：明细页的搜索框收进分类行最右侧的放大镜，点开才出现。
        这个开合状态必须进 DATA_SIG，否则点放大镜时指纹没变、render 直接早退。 */
@@ -697,11 +706,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     billSheetOpen: false,
     /* v6.0.2：本月明细是否已拉过 —— 第一次升起抽屉时才请求，不在进页面时就白等一次。 */
     billListLoaded: false,
+    /* v5.6.2 需求 2：推送深链 #/todos/:id —— 进入应用或 hashchange 后自动打开这条待办 */
+    todoDeepId: 0,
     /* v4.12.0 需求 2：分类与预算只显示「已设预算」的分类，
        其余统一收在一个下拉框里，选了再加预算行。 */
     billBudgetPick: '',
     /* v6.4.0：分类规则默认是标签墙，切到「批量编辑」才是原来的 textarea */
     catRulesBatch: false,
+    /* v5.6.4：近 180 天账单分析结果（未使用分类 + 「其他」里相似备注合并后的建议） */
+    billInsight: null,
     billSending: false,
     // v4.3.1 需求 4：识别截图进行中（挡住重复提交：连点会各发一次请求 = 双倍耗时与费用）
     billOcrBusy: false,
@@ -812,7 +825,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       `<a class="attach" href="${esc(withRecordsKey(attachUrl(a)))}" data-act="attach-download" data-url="${esc(withRecordsKey(attachUrl(a)))}"
           title="下载 ${esc(a.name)}">${
         a.cover
-          ? `<img class="att-thumb" src="${esc(withRecordsKey(a.cover))}" alt="" loading="lazy">`
+          ? `<img class="att-thumb" src="${esc(withRecordsKey(assetUrl(a.cover)))}" alt="" loading="lazy">`
           : `<span class="att-ico">${fileIcoHtml(a.name)}</span>`}` +
       `<span class="att-name">${esc(a.name)}</span><span class="att-size">${esc(fmtBytes(a.size))}</span></a>`).join('') +
       '</div>';
@@ -1135,9 +1148,13 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
          它们的数据来自 billMeta —— 不进指纹的话「我的」页会一直显示旧的预算/报表状态。 */
       state.billMeta, state.billBudgetPick, state.billAiParamsOpen, state.billAiLogs,
       /* v4.16.0 需求 4：推送渠道设置里两套配置的折叠状态（点标题收起 / 展开） */
-      state.pushOpen, state.catRulesBatch]),
+      state.pushOpen, state.catRulesBatch,
+      /* v5.6.3：账单分析结果与规则墙同屏，变化后要重绘 */
+      state.billInsight]),
     bills: () => JSON.stringify([state.bills, state.billChat, state.billStats, state.billMeta,
       state.billScope, state.billQuery, state.billSheetOpen, state.billExport,
+      /* v5.6.2：分类 / 按人筛选与合计都是屏幕内容，不进指纹会点不动 */
+      state.billCategory, state.billPerson, state.billTotalCents, state.billTotalCount,
       /* v4.28.10 需求 6：明细页放大镜的开合（漏了这一步就是「点放大镜没反应」） */
       state.billSearchOpen,
       /* v4.0.0：快捷短语与统计范围也是「屏幕内容」，变了要重绘 */
@@ -1662,7 +1679,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
   async function refreshHomeMonth() {
     const key = homeMonthKey();
-    state.homeMonth = await api('/api/bills/calendar?month=' + key);
+    /* v5.6.2 需求 3：首页日历按「自己 + 所在公共账本全部成员」统计（没加入账本时就是自己） */
+    state.homeMonth = await api('/api/bills/calendar?month=' + key + '&scope=visible');
     state.homeMonthLoaded = key;
   }
 
@@ -1677,7 +1695,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         return;
       }
     }
-    const qs = new URLSearchParams({ from: key, to: key, limit: '50' });
+    /* v5.6.2 需求 3：当日聚合同样按「自己 + 所在公共账本全部成员」拉取 */
+    const qs = new URLSearchParams({ from: key, to: key, limit: '200', scope: 'visible' });
     const out = await api('/api/bills?' + qs.toString());
     state.homeDayBills = out.bills || [];
     state.homeDayLoaded = key;
@@ -2198,6 +2217,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
 
     /* 三行固定结构（标题 / 元信息 / 备注）：备注为空也占位，这样每条待办高度完全一致，
        默认 5 条能稳稳落在一屏内。超出部分由 CSS 单行省略。 */
+    /* v5.6.3 需求 1：由记录本创建的待办（recordId > 0）—— 点备注区域直接打开对应记录的预览页，
+       不再进待办编辑表单；没有备注时给一句「查看对应记录 ›」的提示，不然空行看不出能点。 */
+    const recId = Number(t.recordId) > 0 ? Number(t.recordId) : 0;
+    const noteAttr = recId
+      ? ` data-act="todo-rec-view" data-rec-id="${recId}" role="button" tabindex="0" title="${esc('点击查看对应记录本' + (t.note ? '\n' + String(t.note) : ''))}"`
+      : (t.note ? ` title="${esc(String(t.note))}"` : '');
+    const noteInner = t.note
+      ? esc(String(t.note))
+      : (recId ? '<span class="t-note-rec">查看对应记录 ›</span>' : '');
     return `
       <div class="todo${doneNow ? ' done' : ''}${isRepeat ? ' todo-repeat' : ''}${corners.length ? ' has-corner' : ''}">
         ${tick}
@@ -2205,7 +2233,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           ${cornerHtml}
           <div class="t-title">${esc(t.title)}</div>
           <div class="t-meta">${meta.join('')}</div>
-          <div class="t-note">${t.note ? esc(t.note) : ''}</div>
+          <div class="t-note${t.note ? ' has-note' : ''}${recId ? ' has-rec' : ''}"${noteAttr}>${noteInner}</div>
         </div>
       </div>`;
   }
@@ -3194,7 +3222,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       if (opts && opts.noImg) return '';
       /* v5.4.0（M2/P1-5）：记录本解锁后图片由 <img> 直接请求 → 把解锁凭证以 ?rk= 附在地址上 */
       src = withRecordsKey(src);
-      return `<img class="rec-img" src="${src}" alt="${alt || '图片'}" loading="lazy" `
+      return `<img class="rec-img" src="${assetUrl(src)}" alt="${alt || '图片'}" loading="lazy" `
         + `data-act="img-view" data-src="${src}" title="点击放大">`;
     });
   }
@@ -3439,6 +3467,51 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     render();
     const sc = $('#main');
     if (sc) sc.scrollTop = Number(state.recScroll) || 0;
+  }
+
+  /**
+   * v5.6.3 需求 1：从别处（待办备注）打开某条记录的预览页。
+   *   · 记录可能不在当前 state.records 里（被归档 / 被分类筛选 / 列表还没拉到）→
+   *     先按 id 用 archived=all 拉一次全量再找，找到后补进 state.records，预览页才画得出来；
+   *   · 桌面端走弹窗（与记录本列表一致的 openRecModal），手机端切到「记录本」页签并进入详情；
+   *   · 记录本上锁时接口会报错，给出「先去解锁」的明确提示，不静默失败。
+   */
+  async function openRecordPreview(recId) {
+    const id = Number(recId) || 0;
+    if (!id) return;
+    let r = (state.records || []).find((x) => Number(x.id) === id);
+    if (!r) {
+      try {
+        const out = await api('/api/records?archived=all&limit=1000');
+        const list = (out && out.records) || [];
+        r = list.find((x) => Number(x.id) === id);
+        if (r) {
+          state.records = [r].concat((state.records || []).filter((x) => Number(x.id) !== id));
+        }
+      } catch (err) {
+        const locked = err && err.data && err.data.code === 'RECORDS_LOCKED';
+        toast(locked ? '记录本已上锁，请先到「记录本」输入访问密码解锁' : ((err && err.message) || '记录本打不开'), 'err');
+        return;
+      }
+    }
+    if (!r) { toast('对应的记录不存在或已被删除', 'err'); return; }
+    if (isDesk()) { openRecModal(r); return; }
+    if (state.tab !== 'records') {
+      const sc0 = $('#main');
+      if (sc0) state.recScroll = sc0.scrollTop;
+      state.tab = 'records';
+      state.postViewId = 0;
+      recViewId = id;
+      withViewTransition(() => render());
+      if (sc0) sc0.scrollTop = 0;
+      markTabSeen('records');
+      syncNow({ silent: true, tabSwitch: 'records' });
+      return;
+    }
+    recViewId = id;
+    withViewTransition(() => render());
+    const sc = $('#main');
+    if (sc) sc.scrollTop = 0;
   }
 
   /** 查看页里的勾选项被点后，重新渲染查看页正文（数据已由服务端确认） */
@@ -3820,8 +3893,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <button type="button" class="bill-ocr-btn${ocrOn ? '' : ' off'}" data-act="bill-ocr"
             ${state.billOcrBusy ? 'disabled' : ''} title="${ocrOn
               ? '上传账单截图自动识别' : '未配置AI识别' + esc(ocrHint)}" aria-busy="${state.billOcrBusy ? 'true' : 'false'}">${state.billOcrBusy ? '<span class="ico ico-scanning ico-ocr-scan" aria-hidden="true"></span>' : '<span class="ico ico-camera" aria-hidden="true"></span>'}</button>
-          <input type="text" class="bill-input" placeholder="例如：今天买菜 30 元"
-                 data-preserve="bill-text" data-act="bill-text" maxlength="200">
+          <input type="text" class="bill-input" placeholder="例如：8点早餐 12 元，午餐 25 元"
+                 data-preserve="bill-text" data-act="bill-text" maxlength="500">
           <button type="button" class="btn-primary btn-sm" data-act="bill-send" ${state.billSending ? 'disabled' : ''}>${state.billSending ? '…' : '发送'}</button>
         </div>
         <div class="bill-hint" data-key="bill-hint">
@@ -3891,26 +3964,31 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   }
 
   function billStatCardHtml() {
-    /* v6.0.2：这张卡就是「记账」的全部汇总口径 —— 原来它在明细页、统计页各有一份，
-       现在只留这一张：左上「本月支出 · N 笔」+ 全家 / 我的切换，左下金额（点了开明细），
-       右侧本月花得最多的 5 个分类。
-       ★ 数据取自 /api/bills/bootstrap 的 stats（服务端一次算好），不在前端把明细再累加一遍：
-         前端手里的 state.bills 只是「本月明细」那一批，口径一旦分叉就会两处对不上。
-       ★ 只记支出，所以不再有「收入 / 结余」两格 —— 它们永远是 ¥0.00，留着只会让人疑惑。 */
+    /* v5.6.1：这张卡的口径改为「我的」+「公共账本」。
+       · 默认只看自己的账；
+       · 管理员建了公共账本后，这里多出账本按钮，点它查看该账本汇总（成员在账本里才看得到）；
+       · 数据仍来自 /api/bills/bootstrap 的 stats（服务端把每个可访问账本都算好）。 */
     const st = state.billStats || null;
-    const mine = state.billScope === 'mine';
-    const side = st ? (mine ? st.personal : st.family) : null;
-    const mo = (side && side.month) || null;
+    const ledgers = (state.billMeta && state.billMeta.ledgers) || [];
+    const curLedger = ledgers.find((l) => String(l.id) === String(state.billScope)) || null;
+    const mine = !curLedger;
+    const entry = (st && curLedger)
+      ? ((st.ledgers || []).find((l) => String(l.id) === String(curLedger.id)) || null)
+      : null;
+    const side = mine ? (st && st.personal) : (entry && entry.month);
+    const mo = (side && side.month) || side || null;
     const total = mo ? (mo.expenseCents || 0) : 0;
     const count = mo ? (mo.count || 0) : 0;
-    const rank = (st && (mine ? st.personalCategory : st.monthByCategory)) || [];
+    const rank = (mine
+      ? (st && st.personalCategory)
+      : (entry && entry.monthByCategory)) || [];
     /* v6.5.0：PC 端本月卡改成单列铺满，排行有整行宽度可用 —— 给到 top8；
        手机上没有这条横排（仍是右侧竖排 5 行），口径不动。 */
     const top = rank.slice(0, isWide() ? 8 : 5);
     /* v6.6.0 需求 3：上月同口径（服务端一次算好，见 bills.stats 的 prevMonth）。
-       总额与每一条 top 分类都拿它算「较上月」。口径跟着「全家 / 我的」一起切。 */
-    const pv = (st && st.prevMonth) || null;
-    const pvSide = pv ? (mine ? pv.personal : pv.family) : null;
+       总额与每一条 top 分类都拿它算「较上月」。口径跟着「我的 / 公共账本」一起切。 */
+    const pv = mine ? ((st && st.prevMonth) || null) : ((entry && entry.prevMonth) || null);
+    const pvSide = pv ? (mine ? pv.personal : pv.stats) : null;
     const prevTotal = pvSide ? (Number(pvSide.expenseCents) || 0) : 0;
     const pvRank = pv ? ((mine ? pv.personalCategory : pv.monthByCategory) || []) : [];
     const prevMap = new Map(pvRank.map((r) => [r.category, Number(r.amountCents) || 0]));
@@ -3928,7 +4006,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <span class="bs-rk-v">¥${fmtYuan(r.amountCents)}${d ? `<i class="bs-rk-d ${d.dir}">${d.text}</i>` : ''}</span>
         </button>`;
       }).join('')
-      : `<div class="bs-empty">${mine ? '我这个月还没记过账' : '这个月还没有记账'}</div>`;
+      : `<div class="bs-empty">${mine ? '我这个月还没记过账' : '这个账本本月还没有记账'}</div>`;
     const dt = hasPrev ? bsDelta(total, prevTotal) : null;
     return `
       <div class="stat-card bill-stat">
@@ -3941,13 +4019,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
               <span class="sc-v">¥${fmtYuan(total)}</span>
               <span class="bs-sub">${dt ? `<i class="bs-delta ${dt.dir}" title="较上月（${esc(pv ? pv.month : '')}）的支出">较上月 ${dt.text}</i>` : ''}<span class="bs-more">本月明细</span></span>
             </button>
-            <!-- v6.7.0 需求 3：全家 / 我的 在手机上落到**左下角**（左列底部），
-                 右侧只留 top5；PC 由 CSS 把它抬回金额右边（版式不变）。
-                 塞在 .bs-left 里而不是另起一行 —— 另起一行会把卡再撑高 30px。 -->
-            <div class="bs-seg" data-act="bill-scope">
-              <button type="button" data-scope="all" class="${mine ? '' : 'on'}">全家</button>
+            <!-- v5.6.1：可见范围设置去掉，切换改为「我的 / 各公共账本」；
+                 没有任何公共账本时不显示切换（只统计自己的账）。
+                 v6.7.0 需求 3：切换钮在手机上落到**左下角**（左列底部），
+                 右侧只留 top5；PC 由 CSS 把它抬回金额右边（版式不变）。 -->
+            ${ledgers.length ? `<div class="bs-seg bs-seg-ledger" data-act="bill-scope">
               <button type="button" data-scope="mine" class="${mine ? 'on' : ''}">我的</button>
-            </div>
+              ${ledgers.map((l) => `<button type="button" data-scope="${esc(String(l.id))}" class="${!mine && curLedger && String(curLedger.id) === String(l.id) ? 'on' : ''}" title="公共账本：${esc(l.name)}">${esc(l.name)}</button>`).join('')}
+            </div>` : ''}
           </div>
           <div class="bs-rank">${body}</div>
         </div>
@@ -3961,7 +4040,13 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
        少一个「我现在在哪一屏」的心智负担。 */
   function billSheetHtml() {
     const ym = todayKey().slice(0, 7);
-    const n = state.bills.length;
+    /* v5.6.2 需求 1：笔数 / 消费总和都按当前筛选条件（分类 + 成员 + 搜索词）从服务端合计来 */
+    const n = Number(state.billTotalCount) || state.bills.length;
+    const totalCents = state.billTotalCents != null
+      ? Number(state.billTotalCents) || 0
+      : state.bills.reduce((sum, b) => sum + (Number(b.amountCents) || 0), 0);
+    const filtered = (!!state.billCategory && state.billCategory !== '全部')
+      || (Number(state.billPerson) > 0) || !!state.billQuery.trim();
     const billSearchOpen = !!state.billSearchOpen || !!state.billQuery.trim();
     return `
       <div class="bill-sheet">
@@ -3978,6 +4063,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
               <button type="button" class="bs-x" data-act="bill-sheet-close" aria-label="关闭明细">✕</button>
             </div>
           </div>
+          <div class="bs-sum" aria-live="polite">
+            <span class="bs-sum-lab">${filtered ? '筛选后消费总和' : '本月消费总和'}</span>
+            <b class="bs-sum-val">¥${fmtYuan(totalCents)}</b>
+            <span class="bs-sum-sub">共 ${n} 笔${filtered ? '（已按条件筛选）' : ''}</span>
+          </div>
           <div class="bs-body">${billListHtml()}</div>
         </div>
       </div>`;
@@ -3986,6 +4076,30 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const cats = ['全部'].concat(allBillCats());
     const chips = cats.map((c) =>
       `<button type="button" class="chip${state.billCategory === c ? ' on' : ''}" data-act="bill-cat" data-cat="${esc(c)}">${esc(c)}</button>`).join('');
+    /* v5.6.2 需求 1：「按人」筛选只在看公共账本时出现（自己的账只有自己一个人）。
+       成员名单取账本的 memberIds（管理员 + 被勾选的成员），昵称从 state.members 里查。 */
+    const curLedger = state.billScope && state.billScope !== 'mine'
+      ? ((state.billMeta && state.billMeta.ledgers) || []).find((l) => String(l.id) === String(state.billScope))
+      : null;
+    const ledgerIds = curLedger && Array.isArray(curLedger.memberIds)
+      ? curLedger.memberIds.map((x) => Number(x) || 0).filter((x) => x > 0)
+      : [];
+    const mName = (id) => {
+      const m = (state.members || []).find((x) => Number(x.id) === Number(id));
+      return m ? (m.display_name || m.username || ('成员 ' + id)) : ('成员 ' + id);
+    };
+    const chosenUid = Number(state.billPerson) || 0;
+    const personChips = ledgerIds.length ? `
+        <div class="list-tools bill-tools-row bill-person-row">
+          <div class="cats-wrap">
+            <span class="bill-filter-lab">成员</span>
+            <div class="chips cats-row">
+              <button type="button" class="chip${chosenUid === 0 ? ' on' : ''}" data-act="bill-person" data-uid="0">全部</button>
+              ${ledgerIds.map((id) => `<button type="button" class="chip${chosenUid === id ? ' on' : ''}" data-act="bill-person" data-uid="${id}">${esc(mName(id))}</button>`).join('')}
+            </div>
+          </div>
+        </div>` : '';
+    const hasFilter = !!(state.billQuery.trim() || state.billCategory !== '全部' || chosenUid > 0);
 
     /* ★ 每一行都带 data-key（按账单 id）—— 这不是样式约定，而是「删除后能立刻消失」的关键。
        最小重绘是按「标签名 + class + 同名序号」认领节点的：删掉第 2 条时，第 2 行的位置会被
@@ -4000,7 +4114,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
             <span class="br-amt ${b.kind === 'income' ? 'in' : 'out'}">${moneySigned(b.kind, b.amountCents)}</span>
           </div>
           <div class="br-sub">
-            <span>${esc(b.spentOn)}</span>
+            <span>${esc(b.spentOn)}${b.spentTime ? ` ${esc(b.spentTime)}` : ''}</span>
             <span>· ${esc(b.ownerName)}</span>
             ${billSourceBadge(b)}
             ${b.platform ? `<span class="badge cat">${esc(b.platform)}</span>` : ''}
@@ -4026,9 +4140,11 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       <div class="card card-pad">
         <div class="list-tools bill-tools-row">
           <div class="cats-wrap">
+            <span class="bill-filter-lab">分类</span>
             <div class="chips cats-row">${chips}</div>
           </div>
         </div>
+        ${personChips}
         ${billSearchOpen ? `<div class="rec-search-row">${searchBarHtml({
           act: 'bill-query', clearAct: 'bill-q-clear', preserve: 'bill-q',
           placeholder: '搜索备注 / 分类 / 记账人…', value: state.billQuery,
@@ -4036,7 +4152,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       </div>
       <div class="card bill-list">
         ${rows || `<div class="empty"><span class="em"><span class="ico ico-receipt" aria-hidden="true"></span></span>${
-          state.billQuery.trim() || state.billCategory !== '全部' ? '没有匹配的账单' : '还没有账单，去「记账」说一句话试试'}</div>`}
+          hasFilter ? '没有匹配的账单' : '还没有账单，去「记账」说一句话试试'}</div>`}
       </div>`;
   }
 
@@ -4243,6 +4359,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
               st.errors && st.errors.length ? ` · <span class="warn-text">${esc(st.errors[0])}</span>` : ''}</small></div>
             <button type="button" class="btn-ghost btn-sm" data-act="bill-report-test">试发</button></div>
         </div>
+        <!-- v5.6.1 需求 3：运行状态从「我的」页搬到对应设置项的消息模板上方 -->
+        ${billPushStatusBlock(state.settings)}
         ${msgTplBlock('bill')}`;
   }
 
@@ -4348,6 +4466,91 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     return m.ocrConfigured ? `已配置 · ${r.aiVlModel || '默认模型'}` : '未配置密钥';
   }
 
+  /** v5.6.1：公共账本管理（仅管理员）。
+   *  管理员可建多个账本，每个账本单独设置可见人员：
+   *  · 管理员自己的账自动计入每个账本；
+   *  · 被设为可见的成员：他的全部账自动汇总进账本，他也能查看这个账本；
+   *  · 未被选中的成员仍然只能看到自己的账。 */
+  function billLedgersHtml() {
+    const ledgers = (state.billMeta && state.billMeta.ledgers) || [];
+    const nameOf = (id) => {
+      const m = (state.members || []).find((x) => Number(x.id) === Number(id));
+      return m ? (m.display_name || m.username || `#${id}`) : `#${id}`;
+    };
+    const rows = ledgers.map((l) => `
+      <div class="row">
+        <div class="r-label"><b>${esc(l.name)}</b>
+          <small>可见人员：${l.visibleTo.length ? l.visibleTo.map(nameOf).map(esc).join('、') : '还没有设置'}（管理员自动计入）</small></div>
+        <span class="bk-acts">
+          <button type="button" class="btn-ghost btn-sm" data-act="bill-ledger-edit" data-id="${l.id}">编辑</button>
+          <button type="button" class="btn-ghost btn-sm" data-act="bill-ledger-del" data-id="${l.id}">删除</button>
+        </span>
+      </div>`).join('');
+    return `
+        <div class="sub-head cat-rules-head"><span>公共账本</span>
+          <button type="button" class="btn-ghost btn-sm" data-act="bill-ledger-new">新建账本</button></div>
+        <div class="row-list bill-ledgers">
+          ${rows || '<div class="empty" style="padding:12px 0"><span class="em"><span class="ico ico-wallet" aria-hidden="true"></span></span>还没有公共账本；新建后设置可见人员，对方的账会自动汇总进来</div>'}
+        </div>`;
+  }
+
+  function openBillLedgerForm(id) {
+    const ledgers = (state.billMeta && state.billMeta.ledgers) || [];
+    const l = id ? ledgers.find((x) => Number(x.id) === Number(id)) : null;
+    if (id && !l) { toast('这个公共账本不存在了', 'err'); return; }
+    const members = activeMembers().filter((m) => Number(m.id) !== Number(state.me.id));
+    openModal({
+      title: l ? '编辑公共账本' : '新建公共账本',
+      body: `
+        <label class="field fld"><input class="fld-inp" type="text" data-mk="ledgerName" maxlength="20"
+          value="${esc(l ? l.name : '')}" placeholder="例如：家庭公共账本"><span class="flab">账本名称</span></label>
+        <div class="field"><span>可见人员<span class="field-hint">（被选中的人记的账自动接入本账本，Ta 也能查看本账本）</span></span>
+          <div class="kind-grid ledger-mems">
+            ${members.length
+              ? members.map((m) => `<label class="check-line"><input type="checkbox" data-ledger-mem value="${m.id}"${l && (l.visibleTo || []).map(Number).includes(Number(m.id)) ? ' checked' : ''}><span>${esc(m.display_name || m.username)}</span></label>`).join('')
+              : '<span class="field-hint">还没有其他家庭成员</span>'}
+          </div>
+        </div>
+        <div class="note-box">管理员自己的账自动计入每个公共账本；未被选中的成员仍然只能看到自己的账。</div>`,
+      foot: `<button type="button" class="btn-ghost" data-act="modal-close">取消</button>
+        <button type="button" class="btn-primary" data-act="bill-ledger-save" data-id="${l ? l.id : ''}">保存</button>`,
+    });
+  }
+
+  async function saveBillLedger(id) {
+    const name = String(modalValue('ledgerName') || '').trim();
+    if (!name) { toast('请填写公共账本名称', 'err'); return; }
+    const visibleTo = $$('#modal-layer [data-ledger-mem]').filter((x) => x.checked).map((x) => Number(x.value));
+    try {
+      if (id) {
+        await api('/api/bills/ledgers/' + encodeURIComponent(id), { method: 'PATCH', body: { name, visibleTo } });
+      } else {
+        await api('/api/bills/ledgers', { method: 'POST', body: { name, visibleTo } });
+      }
+      closeModal();
+      await refreshBills();
+      render();
+      toast(id ? '公共账本已保存' : '公共账本已建立', 'ok');
+    } catch (err) { toast(err.message || '保存失败', 'err'); }
+  }
+
+  async function deleteBillLedger(id) {
+    const ledgers = (state.billMeta && state.billMeta.ledgers) || [];
+    const l = ledgers.find((x) => Number(x.id) === Number(id));
+    if (!l) return;
+    if (!window.confirm(`删除公共账本「${l.name}」？\n只删除账本本身，所有账单仍保留在各自记账人名下。`)) return;
+    try {
+      await api('/api/bills/ledgers/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (String(state.billScope) === String(id)) {
+        state.billScope = 'mine';
+        await refreshBillList();
+      }
+      await refreshBills();
+      render();
+      toast('公共账本已删除', 'ok');
+    } catch (err) { toast(err.message || '删除失败', 'err'); }
+  }
+
   /* —— ③ 分类与预算 ——
      v4.12.0 需求 7：页面**只展示已设预算的分类**，没设预算的统一收进下拉框；
      选中下拉里的一项 → 立刻出现一行可填的预算（填完保存即写入）。 */
@@ -4357,39 +4560,47 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     const withBudget = cats.filter((c) => bmap.has(c));
     const noBudget = cats.filter((c) => !bmap.has(c));
     const pick = state.billBudgetPick && noBudget.includes(state.billBudgetPick) ? state.billBudgetPick : '';
-    const budgetRow = (c, cents) => `
-      <div class="budget-row"${isDefaultCat(c) ? '' : ` data-longpress="bill-cat-del" data-kind="expense" data-cat="${esc(c)}"`}>
+    /* v5.6.3：预置分类也允许删除（「其他」是兜底分类保留）—— 删按钮 / 长按删除对两者一视同仁 */
+    const budgetRow = (c, cents) => {
+      const canDel = c !== '其他';
+      return `
+      <div class="budget-row"${canDel ? ` data-longpress="bill-cat-del" data-kind="expense" data-cat="${esc(c)}"` : ''}>
         <span class="bg-name">${esc(c)}${isDefaultCat(c) ? '' : '<i class="bg-tag">自定义</i>'}</span>
         <input type="text" class="cm-budget" placeholder="预算" value="${cents == null ? '' : esc(fmtYuan(cents))}"
                data-act="bill-budget" data-cat="${esc(c)}" inputmode="decimal">
         <span class="bg-unit">元/月</span>
-        ${isDefaultCat(c) ? '' : `<button type="button" class="btn-ghost btn-sm bg-del" data-act="bill-cat-del"
-          data-kind="expense" data-cat="${esc(c)}" title="删除这个分类">删</button>`}
+        ${canDel ? `<button type="button" class="btn-ghost btn-sm bg-del" data-act="bill-cat-del"
+          data-kind="expense" data-cat="${esc(c)}" title="删除这个分类">删</button>` : ''}
       </div>`;
+    };
+    /* v5.6.3 需求 2：原来预算 / 公共账本 / 分类规则三件事挤在同一个折叠里没有边界 ——
+       现在拆成三块（预算 / 公共账本 / 自动识别分类规则），每块一个标题、块间用分隔线断开。 */
     return `
-        <div class="budget-list">
-          ${withBudget.length
-            ? withBudget.map((c) => budgetRow(c, bmap.get(c))).join('')
-            : '<div class="empty" style="padding:14px 0"><span class="em"><span class="ico ico-wallet" aria-hidden="true"></span></span>还没有设置任何预算</div>'}
-          ${pick ? budgetRow(pick, null) : ''}
+        <div class="cat-block" data-cat-block="budget">
+          <div class="sub-head cat-rules-head"><span>预算</span><span class="cat-block-sub">月度预算 · 支出分类</span></div>
+          <div class="budget-list">
+            ${withBudget.length
+              ? withBudget.map((c) => budgetRow(c, bmap.get(c))).join('')
+              : '<div class="empty" style="padding:14px 0"><span class="em"><span class="ico ico-wallet" aria-hidden="true"></span></span>还没有设置任何预算</div>'}
+            ${pick ? budgetRow(pick, null) : ''}
+          </div>
+          <div class="budget-add">
+            <select class="inp-compact oi-cat" data-act="bill-budget-pick">
+              <option value="">＋ 给某个分类设预算</option>
+              ${noBudget.map((c) => `<option value="${esc(c)}"${pick === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="cm-add">
+            <input type="text" maxlength="12" placeholder="新增支出分类" data-mk="newcat-expense">
+            <button type="button" class="btn-ghost btn-sm" data-act="bill-cat-add" data-kind="expense">添加</button>
+          </div>
+          <!-- v4.18.0 需求 1：「保存预算」紧挨着预算行与新增分类 -->
+          <div class="status-ops">
+            <button type="button" class="btn-primary btn-sm" data-act="bill-save-budgets">保存预算</button>
+          </div>
         </div>
-        <div class="budget-add">
-          <select class="inp-compact oi-cat" data-act="bill-budget-pick">
-            <option value="">＋ 给某个分类设预算</option>
-            ${noBudget.map((c) => `<option value="${esc(c)}"${pick === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="cm-add">
-          <input type="text" maxlength="12" placeholder="新增支出分类" data-mk="newcat-expense">
-          <button type="button" class="btn-ghost btn-sm" data-act="bill-cat-add" data-kind="expense">添加</button>
-        </div>
-        <!-- v4.18.0 需求 1：「保存预算」从页面最底部挪到「添加分类」下方 ——
-             预算行 / 新增分类都集中在上面，保存动作紧挨着它们才顺手；
-             下面跟着的分类规则块（管理员）与它互不干扰。 -->
-        <div class="status-ops">
-          <button type="button" class="btn-primary btn-sm" data-act="bill-save-budgets">保存预算</button>
-        </div>
-        ${state.me && state.me.is_admin ? billCatRulesHtml() : ''}`;
+        ${state.me && state.me.is_admin ? `<div class="cat-block" data-cat-block="ledgers">${billLedgersHtml()}</div>` : ''}
+        ${state.me && state.me.is_admin ? `<div class="cat-block" data-cat-block="rules">${billCatRulesHtml()}</div>` : ''}`;
   }
 
   /* v4.17.0 需求 5：自动识别分类规则 —— 用户可维护的「关键词 → 分类」。
@@ -4460,6 +4671,120 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         </div>`;
   }
 
+  /** v5.6.3 需求 2：近 180 天账单分析结果面板（未使用分类 / 「其他」里重复出现的备注） */
+  function billInsightHtml() {
+    const ins = state.billInsight;
+    if (!ins) return '';
+    const unused = Array.isArray(ins.unused) ? ins.unused : [];
+    const notes = Array.isArray(ins.otherNotes) ? ins.otherNotes : [];
+    const cats = allBillCats();
+    const days = Number(ins.days) || 180;
+    const rowUnused = (c) => `
+          <div class="ci-row" data-cat="${esc(c.name)}">
+            <div class="ci-main"><b class="ci-note">${esc(c.name)}</b>
+              <span class="ci-sub">${c.isDefault ? '预置分类' : '自定义分类'} · 近 ${days} 天 0 笔${c.deletable ? '' : ' · 兜底分类保留'}</span></div>
+            ${c.deletable
+              ? `<button type="button" class="btn-ghost btn-sm ci-del" data-act="bill-insight-del-cat" data-cat="${esc(c.name)}">删除分类</button>`
+              : '<span class="ci-keep">不可删除</span>'}
+          </div>`;
+    /* v5.6.4：一组相似备注合并展示 —— 标题是提炼出的共同关键词，下面列出组内各备注与次数 */
+    const rowNote = (x) => {
+      const intro = Array.isArray(x.notes) ? x.notes : [];
+      const showVars = intro.length > 1 || (intro.length === 1 && intro[0].note !== x.keyword);
+      return `
+          <div class="ci-row ci-row-note" data-keyword="${esc(x.keyword)}">
+            <div class="ci-main"><b class="ci-note">${esc(x.keyword)}</b>
+              <span class="ci-sub">出现 ${Number(x.count) || 0} 次 · 合计 ¥${fmtYuan(x.totalCents)}${x.lastOn ? ` · 最近 ${esc(x.lastOn)}` : ''}</span>
+              ${showVars ? `<div class="ci-vars">${intro.map((v) => `<span class="ci-var">${esc(v.note)}<i>×${Number(v.count) || 0}</i></span>`).join('')}</div>` : ''}</div>
+            <div class="ci-ops">
+              <select class="inp-compact ci-cat" data-act="bill-insight-cat" aria-label="选择要加入的分类">
+                <option value="">选分类…</option>
+                ${cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}
+              </select>
+              <button type="button" class="btn-primary btn-sm" data-act="bill-insight-add" data-keyword="${esc(x.keyword)}"
+                title="把「${esc(x.keyword)}」加入所选分类的识别关键词">加入规则</button>
+            </div>
+          </div>`;
+    };
+    return `
+        <div class="cat-insight" aria-live="polite">
+          <div class="ci-head">
+            <span class="ci-range">分析区间 ${esc(ins.from || '')} ~ ${esc(ins.to || '')} · 共 ${Number(ins.billCount) || 0} 笔支出</span>
+          </div>
+          <div class="ci-sec">
+            <div class="ci-sec-t"><b>① 未使用的分类</b><span class="ci-count">${unused.length}</span>
+              <small>近 ${days} 天没有记过账，建议删除</small></div>
+            ${unused.length ? unused.map(rowUnused).join('') : '<div class="ci-empty">近 180 天每个分类都有在用，没有可清理的。</div>'}
+          </div>
+          <div class="ci-sec">
+            <div class="ci-sec-t"><b>② 「其他」里多次出现的备注</b><span class="ci-count">${notes.length}</span>
+              <small>相似备注（去掉金额/标点空格后相同或互相包含）合计 ≥3 次，选中分类点「加入规则」即自动提炼共同关键词</small></div>
+            ${notes.length ? notes.map(rowNote).join('') : '<div class="ci-empty">「其他」里没有相似备注合计 ≥3 次的记录。</div>'}
+          </div>
+        </div>`;
+  }
+
+  /** v5.6.3：调服务端分析近 180 天账单（仅管理员） */
+  async function runBillInsight() {
+    try {
+      const out = await api('/api/bills/insight?days=180');
+      state.billInsight = out;
+      render();
+      const nUnused = (out.unused || []).length;
+      const nNotes = (out.otherNotes || []).length;
+      toast(`分析完成：${nUnused} 个未使用分类 · ${nNotes} 条备注建议`, 'ok');
+    } catch (err) {
+      toast((err && err.message) || '分析失败', 'err');
+    }
+  }
+
+  /** v5.6.3：删除分析出来的未使用分类（预置分类也可删；服务端会拦「其他」） */
+  async function deleteInsightCategory(name) {
+    const cat = String(name || '').trim();
+    if (!cat) return;
+    if (!window.confirm(`确定删除未使用的分类「${cat}」吗？\n\n该分类下更早的账单会移到第一个分类，相关预算也会一并清掉。`)) return;
+    try {
+      const out = await api('/api/bills/categories/delete', { method: 'POST', body: { kind: 'expense', name: cat } });
+      state.billMeta.categories = out.categories;
+      if (state.billInsight) {
+        state.billInsight.unused = (state.billInsight.unused || []).filter((x) => x.name !== cat);
+      }
+      if (state.billBudgetPick === cat) state.billBudgetPick = '';
+      await refreshBills();
+      render();
+      toast(`已删除分类「${cat}」${out.moved ? `（${out.moved} 笔旧账已转到别的分类）` : ''}`, 'ok');
+    } catch (err) {
+      toast((err && err.message) || '删除失败', 'err');
+    }
+  }
+
+  /** v5.6.4：把分析出来的「其他」相似备注组，按管理员选的分类把共同关键词加入自动识别规则 */
+  async function addInsightNoteRule(btn) {
+    const keyword = String((btn && btn.dataset && btn.dataset.keyword) || '').trim();
+    const row = btn && btn.closest ? btn.closest('.ci-row') : null;
+    const sel = row ? row.querySelector('[data-act="bill-insight-cat"]') : null;
+    const cat = String((sel && sel.value) || '').trim();
+    if (!keyword) return;
+    if (!cat) {
+      toast('先给这条备注选一个分类', 'err');
+      if (sel && sel.focus) sel.focus();
+      return;
+    }
+    const next = catRulesOf().map((r) => ({ cat: r.cat, kws: (r.kws || []).slice() }));
+    let rule = next.find((r) => r.cat === cat);
+    if (!rule) {
+      if (next.length >= 50) { toast('分类规则最多 50 条', 'err'); return; }
+      rule = { cat, kws: [] };
+      next.push(rule);
+    }
+    if (rule.kws.indexOf(keyword) < 0) rule.kws.push(keyword);
+    await saveCatRules(next, `已把「${keyword}」加入「${cat}」的识别关键词`);
+    if (state.billInsight) {
+      state.billInsight.otherNotes = (state.billInsight.otherNotes || []).filter((x) => x.keyword !== keyword);
+      render();
+    }
+  }
+
   function billCatRulesHtml() {
     const rules = catRulesOf();
     const kwTotal = rules.reduce((n, r) => n + (r.kws || []).length, 0);
@@ -4483,9 +4808,15 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         </div>`;
     }
 
-    /* 标签模式：一行汇总 + 每类一张小卡 + 底部一个加词条 */
+    /* 标签模式：一行汇总 + 近 180 天账单分析 + 每类一张小卡 + 底部一个加词条 */
     return `${head}
         <div class="cat-rules-sum">${rules.length} 条规则 · ${kwTotal} 个关键词</div>
+        <div class="cat-insight-bar">
+          <div class="ci-bar-text"><b>账单分析</b>
+            <span>从近 180 天账单里找：没用过的分类、「其他」里反复出现的备注（相似写法也归到一起）</span></div>
+          <button type="button" class="btn-ghost btn-sm" data-act="bill-insight-run">${state.billInsight ? '重新分析' : '一键分析近 180 天账单'}</button>
+        </div>
+        ${billInsightHtml()}
         <div class="cat-rules">${rules.map(catRuleRowHtml).join('')
           || '<div class="empty" style="padding:12px 0">还没有规则，在下面加一条</div>'}</div>
         <div class="cat-rule-add">
@@ -4614,7 +4945,13 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
     keepBillFocus();          // ★ 先抢回焦点再进入等待：此时还在用户手势任务里，键盘不会收
     render();
     try {
-      const out = await api('/api/bills/chat', { method: 'POST', body: { text: t, confirm: !!o.confirm }, idem: 'bill-chat' });
+      /* v5.6.1：记账可见设定已去掉 —— 每笔账默认只属于记账人自己；
+         管理员在公共账本里设置可见人员后，成员的账会自动汇总进公共账本。 */
+      const out = await api('/api/bills/chat', {
+        method: 'POST',
+        body: { text: t, confirm: !!o.confirm },
+        idem: 'bill-chat',
+      });
 
       /* ★ 防误点重复：服务端发现「短时间内刚记过一笔相同方向、相同金额」时**不入库**，
          只回一个 needConfirm，由这里问一句 —— 用户确认后带 confirm 再发一次。
@@ -4626,8 +4963,10 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
         const d = out.duplicate || {};
         const what = '支出';
         const where = [d.category, d.note].filter(Boolean).join(' · ');
+        /* v5.6.0：一句话多笔时，任意一笔疑似重复都先整句确认 */
+        const more = Number(out.pendingCount) > 1 ? `\n这句话共有 ${Number(out.pendingCount)} 笔，确认后一起记上。` : '';
         const go = window.confirm(
-          `刚刚已经记过一笔相同的${what} ¥${fmtYuan(d.amountCents || 0)}${where ? `（${where}）` : ''}。\n\n确定要再记一笔吗？`,
+          `刚刚已经记过一笔相同的${what} ¥${fmtYuan(d.amountCents || 0)}${where ? `（${where}）` : ''}。${more}\n\n确定要再记一笔吗？`,
         );
         if (!go) { render(); toast('已取消，没有重复记账'); return; }
         await billSendText(t, { confirm: true });
@@ -4637,12 +4976,16 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       clearBillInput();
       // v4.0.0：本轮产生的气泡随响应带回 → 追加进本地缓存（需求 1：聊天不落库）
       appendBillChat(out.chat);
-      // v4.3.2 需求 1：服务端说这笔与旧账高度相似 → 记下提示，render 时挂到页顶
-      pushBillDupTip(out.bill, out.similar);
+      /* v4.3.2 需求 1：服务端说这笔与旧账高度相似 → 记下提示，render 时挂到页顶
+         v5.6.0：多笔时逐笔处理（out.items），单笔仍走旧字段 */
+      const outs = Array.isArray(out.items) && out.items.length ? out.items : [{ bill: out.bill, similar: out.similar, alert: out.alert }];
+      for (const it of outs) pushBillDupTip(it.bill, it.similar);
       if (!out.ok) {
         toast('这句话里没找到金额，换个说法试试', 'err');
-      } else if (out.alert && out.alert.over) {
-        toast(`「${out.alert.category}」本月已达预算 ¥${fmtYuan(out.alert.budgetCents)}`, 'err');
+      } else {
+        const over = outs.map((x) => x.alert).filter((a) => a && a.over);
+        if (over.length) toast(`「${over[0].category}」本月已达预算 ¥${fmtYuan(over[0].budgetCents)}`, 'err');
+        else if (outs.length > 1) toast(`已记 ${outs.length} 笔`, 'ok');
       }
       if (out.notice) toast(out.notice);
       await reloadBillAll();
@@ -4786,6 +5129,7 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
       note: b.note || '',
       platform: b.platform || '',
       parsedOk: true,
+      mine: b.mine !== false,
     };
     renderBillEditModal();
   }
@@ -5048,6 +5392,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   /* ── 导出 CSV ─────────────────────────────────────────── */
 
   function openBillExport() {
+    const ledgers = (state.billMeta && state.billMeta.ledgers) || [];
+    const cur = state.billScope && state.billScope !== 'mine' ? String(state.billScope) : 'mine';
     openModal({
       title: '导出账单 CSV',
       body: `
@@ -5059,8 +5405,8 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
           <input type="date" data-mk="to" value="${esc(state.billTo)}"></label>
         <label class="field"><span>导出范围</span>
           <select data-mk="scope">
-            <option value="all">全家（所有人记的账）</option>
-            <option value="mine">只看我的</option>
+            <option value="mine"${cur === 'mine' ? ' selected' : ''}>我的账</option>
+            ${ledgers.map((l) => `<option value="${esc(String(l.id))}"${cur === String(l.id) ? ' selected' : ''}>公共账本 · ${esc(l.name)}</option>`).join('')}
           </select></label>`,
       foot: `<button type="button" class="btn-ghost" data-act="modal-close">取消</button>
              <button type="button" class="btn-primary" data-act="bill-export-go">下载</button>`,
@@ -5070,13 +5416,14 @@ const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&
   function doBillExport() {
     const from = modalValue('from');
     const to = modalValue('to');
-    const scope = modalValue('scope') || 'all';
+    const scope = modalValue('scope') || 'mine';
     state.billFrom = from;
     state.billTo = to;
     const qs = new URLSearchParams();
     if (from) qs.set('from', from);
     if (to) qs.set('to', to);
-    qs.set('scope', scope);
+    if (scope && scope !== 'mine') qs.set('ledgerId', scope);
+    else qs.set('scope', 'mine');
     closeModal();
     // 服务端会带 Content-Disposition: attachment，所以这个链接只会触发下载，
     // 不会把用户从当前页面带走
@@ -5784,13 +6131,15 @@ const svgIcon = /^<span class="ico /.test(icon);
    所以这里去掉 card 类；.me-fold 与 .fold-body 两个钩子原样保留（测试按它们定位）。 */
 return `
 <section class="sec me-fold${open ? ' open' : ''}${extraCls ? ' ' + extraCls : ''}">
-<button type="button" class="fold-head" data-act="me-fold" data-key="${key}" aria-expanded="${open ? 'true' : 'false'}">
-<span class="sec-ico${svgIcon ? ' sec-ico-svg' : ''}" aria-hidden="true">${icon}</span>
-          <span class="sec-title">${esc(title)}</span>
-          <span class="sec-note">${esc(note)}</span>
+<button type="button" class="fold-head" data-act="me-fold" data-key="${key}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="me-fold-${key}">
+    <span class="sec-ico${svgIcon ? ' sec-ico-svg' : ''}" aria-hidden="true">${icon}</span>
+          <span class="fh-text">
+            <span class="sec-title">${esc(title)}</span>
+            <span class="sec-note">${esc(note)}</span>
+          </span>
           <span class="fold-caret">${open ? '收起' : '展开'}<i>${open ? '⌃' : '⌄'}</i></span>
         </button>
-        <div class="fold-body${bodyOpen ? '' : ' hidden'}">${inner}</div>
+        <div class="fold-body${bodyOpen ? '' : ' hidden'}" id="me-fold-${key}">${inner}</div>
       </section>`;
   }
 
@@ -5946,12 +6295,6 @@ return `
             <button type="button" class="btn-ghost btn-sm" data-act="push-logs-open">查看</button>
           </div>` : ''}
         </div>
-        <div class="sub-head">运行状态</div>
-        <div id="msg-run-state">
-          ${remindStatusBlock(s)}
-          ${notifyStatusBlock(s)}
-          ${billPushStatusBlock(s)}
-        </div>
         `;
 
     /* —— ⑤ 推送配置（仅管理员）——
@@ -6087,7 +6430,7 @@ return `
       const lastLine = bk
         ? `最近备份：${esc(timeOf(bk.finishedAt || bk.startedAt))} · ${esc(backupFmtSize(bk.totalBytes))} · 校验${bk.integrity === 'ok' ? '通过' : '异常'}`
         : (b && b.error ? `状态读取失败：${esc(b.error)}` : (b ? '还没有备份过' : '正在读取备份状态…'));
-      const rows = list.slice(0, 6).map((r) => {
+      const bkRow = (r) => {
         const ok = r.status === 'ok';
         return `
           <div class="row">
@@ -6101,7 +6444,11 @@ return `
               <button type="button" class="btn-ghost btn-sm" data-act="backup-restore-id" data-id="${esc(r.id)}">恢复</button>
             </span>` : ''}
           </div>`;
-      }).join('');
+      };
+      /* v5.6.1 需求 2：不再把每一份备份都铺在页面上 —— 主界面只显示最近一份，
+         其余收进折叠区「全部备份记录」；旧的 JSON 备份导出 / 恢复入口已删除。 */
+      const latest = list[0] || null;
+      const older = list.slice(1);
       return `
         <div class="row-list">
           <div class="row">
@@ -6109,21 +6456,16 @@ return `
               <small>${lastLine}<br>保留 7 日 + 4 周 + 6 月 · 快照与上传文件都留在服务器本地，不占第二份磁盘</small></div>
             <button type="button" class="btn-soft btn-sm" data-act="backup-run"${st && st.running ? ' disabled' : ''}>立即备份</button>
           </div>
-          ${rows}
+          ${latest ? `<div class="sub-head">最近备份</div>${bkRow(latest)}` : ''}
+          ${older.length ? `<details class="bk-more">
+            <summary>全部备份记录（共 ${list.length} 份，点开查看）</summary>
+            <div class="row-list bk-old-list">${older.map(bkRow).join('')}</div>
+          </details>` : ''}
           <div class="row">
             <div class="r-label"><b>上传归档恢复</b><small>选择 .tar 备份归档（上面的「下载」得到），整体替换现有数据，不可撤销</small></div>
             <button type="button" class="btn-ghost btn-sm" data-act="backup-restore-tar">选择归档</button>
           </div>
-          <div class="row">
-            <div class="r-label"><b>导出 JSON 备份</b><small>旧格式（图片以 base64 内联），仅适合数据量小的家庭</small></div>
-            <button type="button" class="btn-soft btn-sm" data-act="backup-download">下载</button>
-          </div>
-          <div class="row">
-            <div class="r-label"><b>从 JSON 备份恢复</b><small>旧格式，整体替换现有数据，不可撤销</small></div>
-            <button type="button" class="btn-ghost btn-sm" data-act="backup-restore">选择文件</button>
-          </div>
         </div>
-        <input type="file" accept="application/json,.json" class="hidden" id="restore-file">
         <input type="file" accept="application/x-tar,.tar" class="hidden" id="restore-tar-file">`;
     })();
 
@@ -6162,12 +6504,19 @@ return `
         </div>
       </div>
 
-      <!-- v5.0.9（方案 C）：八个设置分区收进**一张**分组卡，行与行之间只靠 1px 线分开
-           （iOS 分组列表）。原来每区一张卡、一屏八张卡加八个间隙，层级被间隙切碎了。 -->
+      <!-- v5.6.2 需求 5：「我的」页菜单按使用场景重新分组（账号 / 家庭与消息 / 记账与智能 / 数据与系统），
+           每组一张 iOS 分组卡；八个分区与 key 顺序保持不变。 -->
+      <div class="me-grp">
+      <div class="me-grp-head"><span class="me-grp-t">账号</span><span class="me-grp-s">昵称 · 头像 · 登录与安全</span></div>
       <div class="card me-group">
       ${meFold('profile', '<span class="ico ico-user" aria-hidden="true"></span>', '个人资料',
         `${esc(me.display_name)} · @${esc(me.username)}`, profileBody)}
+      </div>
+      </div>
 
+      <div class="me-grp">
+      <div class="me-grp-head"><span class="me-grp-t">家庭与消息</span><span class="me-grp-s">成员 · 提醒 · 推送</span></div>
+      <div class="card me-group">
       ${meFold('members', '<span class="ico ico-vis-family" aria-hidden="true"></span>', '家庭设置和成员', `${activeMembers().length} 人`, `
         ${me.is_admin && s ? `
         <div class="sub-head">家庭设置</div>
@@ -6189,14 +6538,25 @@ return `
         notifyBody)}
 
       ${me.is_admin ? meFold('push', '<span class="ico ico-mail" aria-hidden="true"></span>', '推送渠道设置', pushConfigSummary(), pushBody) : ''}
+      </div>
+      </div>
 
+      <div class="me-grp">
+      <div class="me-grp-head"><span class="me-grp-t">记账与智能</span><span class="me-grp-s">AI 识别 · 分类与预算</span></div>
+      <div class="card me-group">
       ${me.is_admin ? meFold('ai', '<span class="ico ico-settings" aria-hidden="true"></span>', 'AI 参数设置', billAiSummary(), billAiBodyHtml()) : ''}
 
       ${meFold('cat', '<span class="ico ico-tag" aria-hidden="true"></span>', '记账分类与预算', billCatSummary(), billCatBodyHtml())}
+      </div>
+      </div>
 
+      <div class="me-grp">
+      <div class="me-grp-head"><span class="me-grp-t">数据与系统</span><span class="me-grp-s">备份 · 运行状态</span></div>
+      <div class="card me-group">
       ${me.is_admin ? meFold('backup', '<span class="ico ico-database" aria-hidden="true"></span>', '数据备份', '导出 / 恢复', backupBody) : ''}
 
       ${meFold('system', '<span class="ico ico-info" aria-hidden="true"></span>', '系统状态', `v${esc((state.config && state.config.version) || '?')}`, systemStatusHtml(s, g, cfg))}
+      </div>
       </div>
 
       <div class="app-foot">${brandFootHtml()}</div>` + '</div>';
@@ -7919,13 +8279,17 @@ return `
     return activeMembers();
   }
 
-  /** 可见范围选择器 + 成员勾选面板。visibleTo 是 id 数组（新数据）或逗号串（兜底） */
-  function visPickHtml(vis, visibleTo) {
+  /** 可见范围选择器 + 成员勾选面板。visibleTo 是 id 数组（新数据）或逗号串（兜底）。
+      opts.locked（v5.6.0）：编辑别人创建的内容时只读展示当前范围，不可修改
+      （「只有创建者可以修改可见范围」—— 控件锁住，提交时也不带这两个字段）。 */
+  function visPickHtml(vis, visibleTo, opts) {
+    const locked = !!(opts && opts.locked);
     const priv = vis === 'private';
     const sel = new Set((Array.isArray(visibleTo) ? visibleTo : String(visibleTo || '').split(','))
       .map((x) => Number(x)).filter(Boolean));
     const meId = Number((state.me && state.me.id) || 0);
     const all = visOthers();
+    const lockTip = '只有创建者可以修改可见范围';
     const chips = all.length
       ? all.map((m) => {
         const id = Number(m.id);
@@ -7934,13 +8298,13 @@ return `
            所以这里不是「一个可以改的选项」，而是一个事实。 */
         const on = isMe || sel.has(id);
         return `<button type="button" class="chip vis-chip${on ? ' on' : ''}${isMe ? ' vis-self' : ''}"
-            data-act="vis-member" data-vis-id="${id}"${isMe ? ' disabled title="本人始终可见"' : ''}>${esc(m.display_name)}${isMe ? '（我）' : ''}</button>`;
+            data-act="vis-member" data-vis-id="${id}"${isMe ? ' disabled title="本人始终可见"' : (locked ? ` disabled title="${lockTip}"` : '')}>${esc(m.display_name)}${isMe ? '（我）' : ''}</button>`;
       }).join('')
       : '<span class="field-hint">家里还没有其他成员</span>';
     return `
-      <div class="segmented" data-act="vis-pick">
-        <button type="button" data-vis="family" class="${priv ? '' : 'on'}"><span class="ico ico-vis-family" aria-hidden="true"></span>全家可见</button>
-        <button type="button" data-vis="private" class="${priv ? 'on' : ''}"><span class="ico ico-vis-private" aria-hidden="true"></span>指定可见成员</button>
+      <div class="segmented${locked ? ' is-locked' : ''}" data-act="vis-pick"${locked ? ` title="${lockTip}"` : ''}>
+        <button type="button" data-vis="family" class="${priv ? '' : 'on'}"${locked ? ' disabled' : ''}><span class="ico ico-vis-family" aria-hidden="true"></span>全家可见</button>
+        <button type="button" data-vis="private" class="${priv ? 'on' : ''}"${locked ? ' disabled' : ''}><span class="ico ico-vis-private" aria-hidden="true"></span>指定可见成员</button>
       </div>
       <div class="vis-members${priv ? '' : ' hidden'}" data-vis-box>
         <div class="chips">${chips}</div>
@@ -8010,6 +8374,22 @@ return `
    * 只列**已勾「开启提醒」且未归档**的记录 —— 归档表示「收起来了」，即使还留着提醒勾选
    * 也不该再被翻出来当候选。数据源复用 /api/records 的默认口径（archived=0），不新增接口。
    */
+  /** v5.6.2 需求 4：记录正文 → 待办备注。
+      逐行过滤掉「已勾选的勾选项（☑ …）」，其余（普通文字 / 未勾选的 ☐ 项）保留；
+      压缩多余空行并截到 500 字。与后端 records.update 回写待办时同一口径（src/api.js todoNoteFromRecord）。 */
+  function todoNoteFromRecordContent(content) {
+    const lines = String(content == null ? '' : content).replace(/\r\n?/g, '\n').split('\n');
+    const kept = [];
+    for (const raw of lines) {
+      const line = String(raw).replace(/[ \t]+$/, '');
+      if (/^\s*☑/.test(line)) continue;      // 已勾选完成的清单项不进备注
+      kept.push(line);
+      if (kept.length >= 80) break;
+    }
+    const text = kept.join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+    return text.length > 500 ? text.slice(0, 499) + '…' : text;
+  }
+
   async function toggleTodoRecordPicker(layer) {
     const wrap = layer.querySelector('#todo-record-wrap');
     if (!wrap) return;
@@ -8024,7 +8404,7 @@ return `
       return;
     }
     wrap.dataset.list = JSON.stringify(list.map((r) => ({
-      id: r.id, title: String(r.title || ''), content: String(r.content || '').slice(0, 500),
+      id: r.id, title: String(r.title || ''), content: todoNoteFromRecordContent(r.content),
     })));
     wrap.innerHTML = `
       <div class="field-hint" style="margin-top:8px">点一条把它的标题与内容带进这条待办（日期、时间仍在这里设）：</div>
@@ -8051,7 +8431,8 @@ return `
     const noteEl = layer.querySelector('[data-mk="note"]');
     if (noteEl) {
       const cur = String(noteEl.value || '').trim();
-      const body = String(rec.content || '').trim();
+      /* v5.6.2 需求 4：记录里已勾选（☑）的清单项不再灌进备注，其余内容照常带入 */
+      const body = todoNoteFromRecordContent(rec.content);
       if (body) noteEl.value = cur ? `${cur}\n\n${body}` : body;
     }
     if (noteWrap) noteWrap.classList.remove('hidden');
@@ -8200,7 +8581,7 @@ return `
         <!-- ① 可见范围置顶（v4.28.8：选「指定可见成员」时列出全部用户，本人恒选中且不可取消）
              v4.28.9 需求 7：去掉「可见范围」这个标题 —— 两个按钮本身就说明了它在问什么。 -->
         <div class="field field-vis">
-          ${visPickHtml(t.visibility, t.visibleTo)}
+          ${visPickHtml(t.visibility, t.visibleTo, { locked: isEdit && t.mine === false })}
         </div>
 
         <!-- ② 参与提醒人物：v4.28.8 去掉括号说明 —— 摘要里会讲清「提醒谁」，
@@ -8357,6 +8738,8 @@ return `
         /* v4.28.15 需求 3：新建与编辑都存草稿，键按条目分（见 editDraftKey） */
         layer.dataset.todoMode = isEdit ? 'edit' : 'new';
         layer.dataset.todoId = isEdit ? String(t.id) : '';
+        /* v5.6.0：'0' = 别人创建的待办 → 可见范围只读且不提交 */
+        layer.dataset.mine = (isEdit && t.mine === false) ? '0' : '1';
         /* 打开时库里的版本号：恢复草稿前先比对，别人改过就不覆盖 */
         layer.dataset.draftUpdatedAt = isEdit ? String(t.updatedAt || '') : '';
         if (isEdit && Number(t.recordId) > 0) layer.dataset.recordId = String(Number(t.recordId));
@@ -8803,8 +9186,9 @@ return `
       // v4.14.0 需求 5：只提交「最多催几次」。
       urgeMaxCount: simple ? 0 : Math.max(0, Math.round(Number(modalValue('urgeMaxCount')) || 0)),
       /* v4.28.2：可见范围 + 指定可见成员一起提交。
-         visibility='family' 时 visibleTo 传空数组，服务端也会强制清空。 */
-      ...visReading(layer),
+         visibility='family' 时 visibleTo 传空数组，服务端也会强制清空。
+         v5.6.0：编辑别人创建的待办时不提交 —— 只有创建者能改可见范围。 */
+      ...(id && layer.dataset.mine === '0' ? {} : visReading(layer)),
     };
     if (!body.title) { toast('请填写「待办事项」', 'err'); return; }
     if (body.repeat && !body.date) { toast('选择重复规则需要先设置开始日期', 'err'); return; }
@@ -9384,7 +9768,20 @@ return `
       quota: out.quota || null,
       ocrConfigured: !!out.ocrConfigured,
       reports: out.reports || null,
+      ledgers: out.ledgers || [],
     };
+    /* v5.6.1：当前选中的公共账本不存在了（被删 / 自己被移出）→ 回到「我的」 */
+    if (state.billScope !== 'mine' && !(out.ledgers || []).some((l) => String(l.id) === String(state.billScope))) {
+      state.billScope = 'mine';
+    }
+    /* v5.6.2：按人筛选只在当前账本里有效 —— 回到「我的」或成员已不在账本里时重置为「全部」 */
+    if (state.billScope === 'mine') {
+      state.billPerson = 0;
+    } else {
+      const led = (out.ledgers || []).find((l) => String(l.id) === String(state.billScope));
+      const ids = led && Array.isArray(led.memberIds) ? led.memberIds.map(Number) : [];
+      if (Number(state.billPerson) > 0 && !ids.includes(Number(state.billPerson))) state.billPerson = 0;
+    }
     state.billStats = out.stats || null;
     // v4.0.0 需求 2：我的快捷短语（服务端按人存）
     if (Array.isArray(out.quick) && out.quick.length) state.billQuick = out.quick;
@@ -9401,12 +9798,19 @@ return `
     qs.set('from', todayKey().slice(0, 8) + '01');
     qs.set('to', todayKey());
     qs.set('limit', '500');
-    if (state.billScope === 'mine') qs.set('scope', 'mine');
+    /* v5.6.1：默认只拉自己的账；选中公共账本时按 ledgerId 拉该账本成员的账 */
+    if (state.billScope && state.billScope !== 'mine') qs.set('ledgerId', String(state.billScope));
+    else qs.set('scope', 'mine');
     if (state.billKind) qs.set('kind', state.billKind);
     if (state.billCategory && state.billCategory !== '全部') qs.set('category', state.billCategory);
+    /* v5.6.2 需求 1：按人筛选（仅公共账本里有效；服务端会再校验该人是否在本口径可见） */
+    if (Number(state.billPerson) > 0) qs.set('userId', String(Number(state.billPerson)));
     if (state.billQuery.trim()) qs.set('q', state.billQuery.trim());
     const out = await api('/api/bills?' + qs.toString());
     state.bills = out.bills || [];
+    /* 消费总和 / 笔数来自服务端同一筛选条件下的 SUM/COUNT（不受 limit 截断影响） */
+    state.billTotalCents = Number(out.totalCents) || 0;
+    state.billTotalCount = Number(out.count != null ? out.count : state.bills.length) || 0;
     state.billListLoaded = true;
   }
 
@@ -9780,6 +10184,7 @@ return `
           quota: out.quota || null,
           ocrConfigured: !!out.ocrConfigured,
           reports: out.reports || null,
+          ledgers: out.ledgers || [],
         };
         state.billStats = out.stats || null;
         if (Array.isArray(out.quick) && out.quick.length) state.billQuick = out.quick;
@@ -9822,6 +10227,7 @@ return `
     /* v5.5.0（M3/P2-2）：刷新 / 分享链接按 hash 还原到对应 tab 或详情页（#/todos、#/moments/12…） */
     applyHash();
     render();
+    if (state.todoDeepId) setTimeout(openPendingTodoDeepLink, 0);
     startPolling();
     // v5.2.3：管理员进入后，后台静默回填一次存量视频封面（一次性，失败不影响主流程）
     scheduleVideoCoverBackfill();
@@ -10016,13 +10422,29 @@ return `
     const id = Number(parts[1]) || 0;
     if (tab === 'moments') state.postViewId = id > 0 ? id : 0;
     if (tab === 'records') recViewId = id > 0 ? id : null;
+    /* v5.6.2 需求 2：待办提醒推送的深链 #/todos/:id → 打开对应待办的详情 / 编辑 */
+    state.todoDeepId = tab === 'todos' && id > 0 ? id : 0;
     return true;
+  }
+
+  /** v5.6.2 需求 2：数据就绪后处理 #/todos/:id 深链（找不到就停在待办列表，不报错） */
+  async function openPendingTodoDeepLink() {
+    const id = Number(state.todoDeepId) || 0;
+    state.todoDeepId = 0;
+    if (!id) return;
+    const t = (state.todos || []).find((x) => Number(x.id) === id);
+    if (!t) return;
+    try { await openTodoForm(t); } catch { /* 忽略：深链只是快捷入口 */ }
   }
 
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('hashchange', () => {
       if (!state.me) return;
-      if (applyHash()) { render(); syncHash(); }
+      if (applyHash()) {
+        render();
+        syncHash();
+        if (state.todoDeepId) setTimeout(openPendingTodoDeepLink, 0);
+      }
     });
   }
 
@@ -10542,6 +10964,11 @@ return `
       case 'todo-edit': {
         const t = state.todos.find((x) => x.id === id);
         if (t) await openTodoForm(t);
+        break;
+      }
+      /* v5.6.3 需求 1：由记录本创建的待办 —— 点备注区域打开对应记录的预览页 */
+      case 'todo-rec-view': {
+        await openRecordPreview(Number(el.dataset.recId) || 0);
         break;
       }
       /* v4.28.15 需求 2：点右上角任意角标 → 列出这条待办**全部**角标与含义。
@@ -11340,9 +11767,11 @@ return `
            刻意留着分类，于是点过 top 分类后再点金额还是那一类，看起来像卡住了。
            搜索词仍留着（那是用户当下在查的东西），只重置分类。 */
         const hadCat = !!state.billCategory && state.billCategory !== '全部';
+        const hadPerson = Number(state.billPerson) > 0;
         state.billCategory = '全部';
         state.billSheetOpen = true;
-        if (!state.billListLoaded || hadCat) await refreshBillList();
+        state.billPerson = 0;
+        if (!state.billListLoaded || hadCat || hadPerson) await refreshBillList();
         render();
         break;
       }
@@ -11350,6 +11779,8 @@ return `
          只带筛选条件，不回改「全家 / 我的」—— 上面那对切换是口径，这里是钻取。 */
       case 'bill-cat-open': {
         state.billCategory = el.dataset.cat || '全部';
+        /* 从汇总卡钻取的是该分类的「全部成员」总额 —— 清掉上一次按人筛选，避免看起来像没数据 */
+        state.billPerson = 0;
         state.billSheetOpen = true;
         await refreshBillList();
         render();
@@ -11409,17 +11840,32 @@ return `
       case 'bill-scope': {
         const b = e.target.closest('[data-scope]');
         if (b) {
-          state.billScope = b.dataset.scope === 'mine' ? 'mine' : 'all';
+          state.billScope = b.dataset.scope === 'mine' ? 'mine' : String(b.dataset.scope || 'mine');
+          /* v5.6.2：换了口径（我的 / 某个账本），按人筛选跟着清空 */
+          state.billPerson = 0;
           await refreshBillList();
           render();
         }
         break;
       }
+      case 'bill-ledger-new': openBillLedgerForm(0); break;
+      case 'bill-ledger-edit': openBillLedgerForm(Number(el.dataset.id) || 0); break;
+      case 'bill-ledger-del': await deleteBillLedger(Number(el.dataset.id) || 0); break;
+      case 'bill-ledger-save': await saveBillLedger(Number(el.dataset.id) || 0); break;
       case 'bill-cat':
         state.billCategory = el.dataset.cat || '全部';
         await refreshBillList();
         render();
         break;
+      /* v5.6.2 需求 1：明细抽屉按人筛选（与分类可叠加；0 = 全部成员） */
+      case 'bill-person': {
+        const uid = Number(el.dataset.uid) || 0;
+        if ((Number(state.billPerson) || 0) === uid) break;
+        state.billPerson = uid;
+        await refreshBillList();
+        render();
+        break;
+      }
       case 'bill-q-clear':
         clearSearchInput('bill-query');
         state.billQuery = '';
@@ -11479,6 +11925,10 @@ return `
       case 'bill-cat-rules-reset': await resetBillCatRules(); break; // v4.18.0 需求 2：恢复内置默认规则
       /* v6.4.0 需求 3：分类规则的标签墙 —— 切批量编辑 / 删整条 / 删单个词 / 加词 */
       case 'bill-cat-rules-mode': state.catRulesBatch = !state.catRulesBatch; render(); break;
+      /* v5.6.3 需求 2：一键分析近 180 天账单 → 未使用分类删除 / 重复备注加入规则 */
+      case 'bill-insight-run': await runBillInsight(); break;
+      case 'bill-insight-del-cat': await deleteInsightCategory(el.dataset.cat || ''); break;
+      case 'bill-insight-add': await addInsightNoteRule(el); break;
       case 'cat-rule-del': {
         const cat = String(el.dataset.cat || '');
         await saveCatRules(catRulesOf().filter((r) => r.cat !== cat), `已删掉「${cat}」这条规则`);
@@ -11577,35 +12027,6 @@ return `
         await refreshBills(); render();
         break;
 
-      case 'backup-download': {
-        try {
-          /* v4.20.0（审查 C-1）：导出是**管理员职能**，非管理员会拿到 403。
-             这里把服务端那句人话原样透出来，而不是笼统的「导出失败」——
-             否则家人点一下只会看到「导出失败」，无从知道该找谁。 */
-          const res = await fetch(API_BASE + '/api/backup', { credentials: 'same-origin' });
-          if (!res.ok) {
-            let msg = '导出失败';
-            try {
-              const d = await res.json();
-              if (d && d.error) msg = d.error;
-            } catch { /* 响应不是 JSON 就沿用默认文案 */ }
-            throw new Error(msg);
-          }
-          const blob = await res.blob();
-          const cd = res.headers.get('Content-Disposition') || '';
-          const m = /filename="([^"]+)"/.exec(cd);
-          const a = document.createElement('a');
-          a.href = URL.createObjectURL(blob);
-          a.download = m ? m[1] : 'family-hub-backup.json';
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-          toast('备份已开始下载', 'ok');
-        } catch (err) { toast(err.message, 'err'); }
-        break;
-      }
-      case 'backup-restore': $('#restore-file').click(); break;
       /* v5.3.0（M1/P0-2 + P0-6）：落盘备份 / 校验 / 下载 / 按备份恢复 / 归档恢复 */
       case 'backup-run': {
         if (el.disabled) break;
@@ -11722,7 +12143,8 @@ return `
     if (!btn) return;
     const act = seg.dataset.act;
     $$('button', seg).forEach((b) => b.classList.toggle('on', b === btn));
-    const layer = $('#modal-layer');
+    /* v5.6.0：记账页的可见范围控件不在弹窗里（挂在 data-vis-host 容器上） */
+    const layer = $('#modal-layer') || (seg.closest ? seg.closest('[data-vis-host]') : null);
 
     if (act === 'vis-pick' && layer) {
       /* v4.28.2：可见范围切换。成员面板跟着显隐；参与人里的不可见成员立刻置灰。
@@ -12425,22 +12847,6 @@ return `
         if (btn) btn.disabled = false;
         toast('已选择图片，点「保存」后生效', 'ok');
       } catch (err) { toast(err.message || '这张图片读不出来', 'err'); }
-    }
-
-    if (el.id === 'restore-file') {
-      const file = (el.files || [])[0];
-      el.value = '';
-      if (!file) return;
-      if (!window.confirm('恢复会用备份文件整体替换当前全部数据，且无法撤销。确定继续吗？')) return;
-      try {
-        const text = await file.text();
-        const payload = JSON.parse(text);
-        const out = await api('/api/restore', { method: 'POST', body: payload });
-        const r = out.restored;
-        toast(`恢复完成：事项 ${r.todos} · 动态 ${r.posts} · 评论 ${r.comments} · 记录 ${r.records}`, 'ok');
-        window.alert('数据已恢复，需要重新登录。');
-        handleLogoutLocally();
-      } catch (err) { toast('恢复失败：' + err.message, 'err'); }
     }
 
     if (el.id === 'restore-tar-file') {
@@ -13562,7 +13968,7 @@ return `
       const src = recImgSrc(im);
       const note = recImgNote(im);
       return `<div class="thumb has-note">`
-        + `<img src="${esc(assetUrl(src))}" alt="" data-act="img-view" data-src="${esc(src)}" title="点击放大">`
+        + `<img src="${esc(withRecordsKey(assetUrl(src)))}" alt="" data-act="img-view" data-src="${esc(withRecordsKey(src))}" title="点击放大">`
         + `<button type="button" data-act="rec-img-del" data-i="${i}" title="移除">×</button>`
         + `<input type="text" class="thumb-note" data-act="rec-img-note" data-i="${i}" maxlength="60"`
         + ` placeholder="备注…" value="${esc(note)}" title="给这张图写点说明，会显示在查看页图片下方">`
@@ -13575,7 +13981,7 @@ return `
     if (!box) return;
     box.innerHTML = recThumbHtml(imgs);
     /* 灯箱图组要跟着列表走：增删图后重写一次（img-view 翻页看的是它） */
-    box.setAttribute('data-gal', JSON.stringify(imgs.map(recImgSrc)));
+    box.setAttribute('data-gal', JSON.stringify(imgs.map(recImgSrc).map(withRecordsKey)));
   }
 
   /* ── 记录本附件（v1.5.0） ─────────────────────────────── */
@@ -13586,7 +13992,7 @@ return `
     if (!atts.length) return '';
     return atts.map((a, i) =>
       `<span class="attach-chip" title="${esc(a.name)}">` +
-      `${a.cover ? `<img class="att-thumb" src="${esc(a.cover)}" alt="" loading="lazy">` : `<span class="att-ico">${fileIcoHtml(a.name)}</span>`}` +
+      `${a.cover ? `<img class="att-thumb" src="${esc(withRecordsKey(assetUrl(a.cover)))}" alt="" loading="lazy">` : `<span class="att-ico">${fileIcoHtml(a.name)}</span>`}` +
       `<span class="att-name">${esc(a.name)}</span>` +
       `<span class="att-size">${esc(fmtBytes(a.size))}</span>` +
       `<button type="button" class="att-del" data-act="rec-att-del" data-i="${i}" title="移除">×</button>` +
@@ -13665,7 +14071,7 @@ return `
              v4.28.9 需求 7：「谁能看到」这个标题删掉 —— 两个按钮自己说明了在问什么。 -->
         <div class="rec-head-fields">
           <div class="field field-vis">
-            ${visPickHtml(r.visibility, r.visibleTo)}
+            ${visPickHtml(r.visibility, r.visibleTo, { locked: isEdit && r.mine === false })}
           </div>
           ${recRemindBlock(r)}
         </div>
@@ -13708,7 +14114,7 @@ return `
         <!-- v4.28.9 需求 10：图片 / 附件的标题与括号说明删除，
              大小规则直接标在按钮上 —— 规则要在「要按的地方」被读到。 -->
         <div class="field field-bare">
-          <div class="composer-imgs" id="rec-imgs" data-gal="${esc(JSON.stringify((r.images || []).map(recImgSrc)))}">${recThumbHtml(r.images || [])}</div>
+          <div class="composer-imgs" id="rec-imgs" data-gal="${esc(JSON.stringify((r.images || []).map(recImgSrc).map(withRecordsKey)))}">${recThumbHtml(r.images || [])}</div>
         </div>
         <!-- v6.8.1 需求 3：只留一个「附件」入口。选到图片走原来的图片上传/压缩链路，
              缩略图下面还能写备注；其它文件继续走 /api/upload-file。 -->
@@ -13733,6 +14139,8 @@ return `
         if (draftOk || editD) paintDraftHint('rec');
         layer.dataset.category = curCat;
         layer.dataset.visibility = r.visibility;
+        /* v5.6.0：是否是本人创建的（'0' = 别人的记录 / 待办 → 可见范围只读且不提交） */
+        layer.dataset.mine = (isEdit && r.mine === false) ? '0' : '1';
         layer.dataset.pinned = r.pinned ? '1' : '0';
         layer.dataset.images = JSON.stringify(r.images || []);
         layer.dataset.attachments = JSON.stringify(r.attachments || []);
@@ -13853,11 +14261,13 @@ return `
       images,
       attachments,
       pinned: layer.dataset.pinned === '1',
-      ...visReading(layer),
       /* v4.28.6：只提交「想不想提醒」。时间 / 提前天数 / 渠道不再由记录本承担 ——
          它们改到「待办 → 添加待办 → 记录本提醒」里设置，服务端据此不再自动排 remind_at。 */
       remind: modalChecked('recRemind'),
     };
+    /* v5.6.0：编辑别人创建的记录时不提交 visibility / visibleTo —— 只有创建者能改可见范围，
+       旧版把它们一起提交会被服务端整条 403，内容改不进去。 */
+    if (!id || layer.dataset.mine !== '0') Object.assign(body, visReading(layer));
     if (!body.title) { toast('请填写标题', 'err'); return; }
     if (!body.category) { toast('请填写或选择一个分类', 'err'); return; }
     try {
@@ -13933,6 +14343,8 @@ return `
         <label class="field"><span>默认提醒时间<span class="field-hint">（待办没有开始时间时按这个点提醒）</span></span>
           <input type="time" data-mk="aRemindTime" value="${esc(time)}"></label>
         ${myChannelSelect('todo')}
+        <!-- v5.6.1 需求 3：运行状态从「我的」页搬到对应设置项的消息模板上方 -->
+        ${remindStatusBlock(state.settings)}
         ${msgTplBlock('remind')}`,
       foot: `<button type="button" class="btn-ghost" data-act="modal-close">取消</button>
         <button type="button" class="btn-primary" data-act="admin-msg-save" data-which="remind">保存</button>`,
@@ -13987,6 +14399,8 @@ return `
             <input type="number" class="inp-compact" data-mk="aMaxPerMin" min="1" max="500" inputmode="numeric"
                    value="${esc(String(Number(s.notifyMaxPerMin || g.notifyMaxPerMin || 20)))}"></div></div>
         ${myChannelSelect('notify')}
+        <!-- v5.6.1 需求 3：运行状态从「我的」页搬到对应设置项的消息模板上方 -->
+        ${notifyStatusBlock(state.settings)}
         ${msgTplBlock('notify')}`,
       foot: `<button type="button" class="btn-ghost" data-act="modal-close">取消</button>
         <button type="button" class="btn-primary" data-act="admin-msg-save" data-which="notify">保存</button>`,
@@ -14816,11 +15230,17 @@ return `
           <span class="rs-title">待办提醒</span>
           ${pill}
         </div>
+        <!-- v5.6.1 需求 3：运行状态移到「待办提醒」设置弹窗的消息模板上方，展示更多内容 -->
         <div class="rs-grid">
+          ${rsCell('开关状态', s.remindEnabled === false ? '已关闭' : '已开启')}
+          ${rsCell('默认提醒时间', s.remindDefaultTime || '08:00')}
           ${rsCell('上次扫描', fmt(st.at))}
           ${rsCell('检查待办', checked ? `${checked} 条` : '—')}
           ${rsCell('发出提醒', `${sent} 封`)}
           ${rsCell('送达人数', recipients ? `${recipients} 人` : '—')}
+          ${rsCell('等待配置邮箱', `${waiting} 条`)}
+          ${rsCell('超时未发', `${expired} 条`)}
+          ${rsCell('发件配置', smtpReady ? '已配置' : '未配置', smtpReady ? '' : 'warn', true)}
         </div>
         ${notes.map((n) => `<div class="rs-line ${n.tone}">${esc(n.text)}</div>`).join('')}
         <div class="status-ops">
@@ -14871,15 +15291,25 @@ return `
     if (Number(st.dropped)) notes.push({ tone: 'warn', text: `超过每分钟 ${notifyMaxPerMin()} 封的上限，已跳过 ${Number(st.dropped)} 封（防轰炸，可在「内容通知 → 设置」里调整上限）。` });
     if (st.errors && st.errors.length) notes.push({ tone: 'danger', text: st.errors.slice(0, 2).join('；') });
 
+    const timing = notifyTimingSummary(s);
+    const nextDue = pendingN && q.nextAt ? new Date(q.nextAt) : null;
+    const nextHhmm = nextDue && !Number.isNaN(nextDue.getTime())
+      ? `${String(nextDue.getHours()).padStart(2, '0')}:${String(nextDue.getMinutes()).padStart(2, '0')}` : '—';
     return `<div id="notify-status" class="run-state">
         <div class="rs-head">
           <span class="rs-title">内容通知</span>
           ${off ? rsPill('off', '已关闭') : rsPill('ok', '已开启')}
         </div>
+        <!-- v5.6.1 需求 3：搬到「内容通知」设置弹窗的消息模板上方，展示更多内容 -->
         <div class="rs-grid">
+          ${rsCell('开关状态', off ? '已关闭' : '已开启')}
           ${rsCell('上次通知', fmt(st.at))}
           ${rsCell('已发出', `${sent} 封`)}
           ${rsCell('待发队列', pendingN ? `${pendingN} 条` : '无')}
+          ${rsCell('通知类型', kinds, '', true)}
+          ${rsCell('发送时机', timing)}
+          ${rsCell('下次发送', pendingN ? nextHhmm : '—')}
+          ${rsCell('已跳过', Number(st.dropped) ? `${Number(st.dropped)} 封` : '0 封', Number(st.dropped) ? 'warn' : '')}
         </div>
         ${notes.map((n) => `<div class="rs-line ${n.tone}">${esc(n.text)}</div>`).join('')}
       </div>`;
@@ -14914,16 +15344,20 @@ return `
     };
     const failed = /失败|错误|error/i.test(String(st.result || ''));
     const notes = [];
-    if (!on) notes.push({ tone: '', text: '日报已关闭，全家都不会收到账单汇总；手动记账不受影响。' });
+    const channels = rep.channels || {};
+    const chanText = channels.mail && channels.wecom ? '邮件 + 企业微信'
+      : channels.mail ? '邮件'
+        : channels.wecom ? '企业微信' : '未配置';
+    if (!on) notes.push({ tone: '', text: '日报已关闭，不会发出账单汇总；手动记账不受影响。' });
     if (failed) notes.push({ tone: 'danger', text: String(st.result || '') });
     if (st.errors && st.errors.length) notes.push({ tone: 'danger', text: st.errors.slice(0, 2).join('；') });
     if (on && !failed) {
-      notes.push({ tone: '', text: `每天 ${esc(rep.dailyTime || '21:00')} 发一次前一天账单给全家${
+      notes.push({ tone: '', text: `每天 ${esc(rep.dailyTime || '21:00')} 发一次「我的 + 公共账本」账单汇总${
         rep.monthlyReport ? '，每月 1 号另发一份月报' : ''}。` });
     }
     /* v4.16.0 需求 4：企业微信这条腿按账号映射投递，一个都没映射就等于发不出去 ——
        这是最容易「看起来开着、其实收不到」的情况，直接在运行状态里点出来。 */
-    if (on && rep.channels && rep.channels.wecom && !(Number(rep.wecomRecipientCount) > 0)) {
+    if (on && channels.wecom && !(Number(rep.wecomRecipientCount) > 0)) {
       notes.push({ tone: 'warn', text: '企业微信还没有可投递的家人：去「推送渠道设置 → 企业微信推送 → 账号映射」对应一下。' });
     }
     return `<div id="bill-push-status" class="run-state">
@@ -14931,9 +15365,15 @@ return `
           <span class="rs-title">记账推送</span>
           ${on ? rsPill('ok', '已开启') : rsPill('off', '已关闭')}
         </div>
+        <!-- v5.6.1 需求 3：搬到「记账推送」设置弹窗的消息模板上方，展示更多内容 -->
         <div class="rs-grid">
+          ${rsCell('日报开关', on ? '已开启' : '已关闭')}
           ${rsCell('推送时间', rep.dailyTime || '21:00')}
           ${rsCell('日报口径', rep.reportWhen === 'same_day' ? '当天发当天' : '第二天发前一天')}
+          ${rsCell('月初月报', rep.monthlyReport ? '已开启' : '已关闭')}
+          ${rsCell('附带待办', rep.attachTodo === false ? '不附带' : '附带')}
+          ${rsCell('推送通道', chanText)}
+          ${rsCell('企微收件人', channels.wecom ? `${Number(rep.wecomRecipientCount) || 0} 人` : '未启用')}
           ${rsCell('上次发送', at(st.at))}
           ${rsCell('发送结果', st.result || '尚无记录', failed ? 'danger' : '', true)}
         </div>
@@ -15023,7 +15463,15 @@ return `
       imageMaxMb: 10,
       fileMaxMb: 20,
       videoMaxMb: 50,
+      siteUrl: '',
+      siteUrlMax: 200,
     };
+    /* v5.6.2 需求 2：站点访问地址 —— 推送消息里的链接前缀。
+       没填过时按当前浏览器地址（含部署前缀）预填，管理员确认或改成外网域名即可。 */
+    const curSite = (() => {
+      try { return String(location.origin || '') + API_BASE; } catch { return ''; }
+    })();
+    const siteUrlVal = (s && s.siteUrl) ? s.siteUrl : curSite;
     /* v4.28.10 需求 8：这一页只留「这个家叫什么」和三个上传上限。
        · 站点名称下方那句说明删除（输入框自己说明了它是名字）；
        · 「新成员自助注册」整块下线 —— 注册开关改由首启流程 / 邀请决定，
@@ -15042,6 +15490,14 @@ return `
                      placeholder="${esc(s.defaultSiteName || DEFAULT_APP_NAME)}">
               <button type="button" class="btn-ghost btn-sm" data-act="settings-site-reset">恢复默认</button>
             </div>
+          </div>
+          <!-- v5.6.2 需求 2：各渠道推送消息里的链接都以这个地址开头（打开设置时预填当前浏览器地址） -->
+          <div class="field"><span>站点访问地址</span>
+            <input type="url" data-mk="siteUrl" maxlength="${Number(s.siteUrlMax) || 200}"
+                   value="${esc(siteUrlVal)}"
+                   placeholder="https://nas.example.com:5666/app/familyhub"
+                   inputmode="url" autocomplete="url" spellcheck="false">
+            <div class="field-hint">推送消息里的链接会拼上这个地址（如 <code>/#/todos/12</code>）。已按当前浏览器地址预填，可改成外网域名；留空保存则推送不带链接。</div>
           </div>
           <!-- v5.0.1：首个人建成管理员后注册会自动关闭（安全默认），但界面必须留一个能重新打开的地方，
                否则家人没法自己加入。这里只放开关，不再放「新成员自助注册」那一整块。 -->
@@ -15147,6 +15603,8 @@ return `
       imageMaxMb: Number(modalValue('imageMaxMb')) || 10,
       fileMaxMb: Number(modalValue('fileMaxMb')) || 20,
       videoMaxMb: Number(modalValue('videoMaxMb')) || 50,
+      /* v5.6.2 需求 2：站点访问地址（推送链接前缀；空串 = 不带链接） */
+      siteUrl: modalValue('siteUrl').trim(),
     };
     try {
       const out = await api('/api/settings', { method: 'POST', body });
@@ -15157,6 +15615,7 @@ return `
       state.config.imageMaxMb = out.settings.imageMaxMb;
       state.config.fileMaxMb = out.settings.fileMaxMb;
       state.config.videoMaxMb = out.settings.videoMaxMb;
+      state.config.siteUrl = out.settings.siteUrl || '';
       // 站点名称会改到顶栏 / 页脚 / 浏览器标签等静态 DOM 上，render() 覆盖不到它们，
       // 必须在这里显式刷一次（服务端已是清洗后的最终值，再走一遍 setAppName 做兜底）。
       setAppName(out.settings.siteName);
